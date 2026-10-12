@@ -100,8 +100,21 @@ void main() {
     float primary_depth;
     vec3 final_color = trace(ray, rng_state, primary_depth);
 
+    // Record a second, deterministic depth probe for the optical centre of
+    // the rhabdomere.  This is deliberately separate from the Monte Carlo
+    // sample set used for colour and mean-depth reduction.
+    float centre_depth = -1.0;
+    if (sample_idx == 0u) {
+        Ray centre_ray;
+        centre_ray.origin = sh_P;
+        centre_ray.t = 1.0 / 0.0;
+        centre_ray.inv_direction = 1.0 / sh_F;
+        uint centre_rng = pcg_hash(base_seed + 1000003u);
+        vec3 unused_centre_color = trace(centre_ray, centre_rng, centre_depth);
+    }
+
     // Alpha channel stores ray weight for reduction.comp
     uint global_id = ray_group_idx * uint(nb_samples) + sample_idx;
     ray_results[global_id].color_weight = vec4(final_color, ray_weight);
-    ray_results[global_id].depth_data = vec4(primary_depth, 0.0, 0.0, 0.0);
+    ray_results[global_id].depth_data = vec4(primary_depth, centre_depth, 0.0, 0.0);
 }

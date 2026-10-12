@@ -13,7 +13,7 @@ layout(std430, binding = BINDING_COLORS)            writeonly buffer ColorOutput
 layout(std430, binding = BINDING_EMA_STATE)         buffer           EmaHistory       { vec4 ema_state[]; };
 layout(std430, binding = BINDING_RHAB_DYNAMIC)      readonly buffer  RhabDynamicBlock { RhabdomereDynamic rhab_dynamic[]; };
 // stats_a = (sum, sum of squares, minimum, maximum)
-// stats_b = (valid count, unused, unused, unused)
+// stats_b = (valid count, centre-ray depth, unused, unused)
 layout(std430, binding = BINDING_DEPTH)             writeonly buffer DepthOutput     { vec4 depth_stats_a[]; };
 layout(std430, binding = BINDING_DEPTH_STATS_B)     writeonly buffer DepthOutputB    { vec4 depth_stats_b[]; };
 struct RayResult {
@@ -131,7 +131,8 @@ void main() {
 
         // Store moments and extrema. Python derives mean and standard deviation.
         depth_stats_a[out_idx] = s_depth_a[0];
-        depth_stats_b[out_idx] = s_depth_b[0];
+        float centre_depth = ray_results[start_idx].depth_data.y;
+        depth_stats_b[out_idx] = vec4(s_depth_b[0].x, centre_depth, 0.0, 0.0);
 
         // RGB channels: Integrated and scaled by gain
         // Alpha channel: The adaptation/gain factor itself

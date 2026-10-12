@@ -51,7 +51,11 @@ def save_take(rows: list, layout: dict, meta: dict) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     df = pl.DataFrame(rows).with_columns(
         pl.col('visual_output').cast(pl.List(pl.Float32)),
-        pl.col('depth').cast(pl.List(pl.Float32)),
+        *[pl.col(name).cast(pl.List(pl.Float32)) for name in (
+            'depth_mean', 'depth_std', 'depth_centre_ray',
+            'depth_median', 'depth_p10', 'depth_p90',
+        )],
+        pl.col('depth_valid_count').cast(pl.List(pl.Int32)),
     )
     df.write_parquet(OUTPUT_DIR / 'data.parquet')
 
@@ -103,6 +107,29 @@ def advance_scripted_path(agent: Agent, path: str, step: int, dt: float,
     agent.lookat(centre)
 
 
+def depth_distribution_stats(output) -> dict[str, list]:
+    """Return selected per-rhabdomere depth statistics for one frame."""
+    if output.raw_depth is None:
+        raise RuntimeError('Raw depth capture is required for quantile statistics')
+    raw_depth = np.asarray(output.raw_depth, dtype=np.float32)
+    valid_depth = np.where(raw_depth >= 0.0, raw_depth, np.nan)
+    quantiles = np.nanquantile(valid_depth, (0.1, 0.5, 0.9), axis=1).T
+    target_size = np.asarray(output.depth).size
+    if quantiles.shape[0] != target_size:
+        if target_size % quantiles.shape[0] != 0:
+            raise ValueError('Raw depth and reduced depth shapes are incompatible')
+        quantiles = np.repeat(quantiles, target_size // quantiles.shape[0], axis=0)
+    return {
+        'depth_mean': np.asarray(output.depth, dtype=np.float32).reshape(-1).tolist(),
+        'depth_std': output.depth_stats['std'].tolist(),
+        'depth_valid_count': output.depth_stats['valid_count'].tolist(),
+        'depth_centre_ray': output.depth_stats['centre_ray'].tolist(),
+        'depth_median': quantiles[:, 1].astype(np.float32).tolist(),
+        'depth_p10': quantiles[:, 0].astype(np.float32).tolist(),
+        'depth_p90': quantiles[:, 2].astype(np.float32).tolist(),
+    }
+
+
 if __name__ == '__main__':
 
     args = parse_args()
@@ -147,6 +174,7 @@ if __name__ == '__main__':
         randomness_mode=RandomnessMode.Halton,
         sampling_mode=SamplingMode.Waveguide,
         enable_microsaccades=ENABLE_DYNAMICS,
+        capture_raw_depth=True,
         enable_direct=True, enable_shadows=True, enable_ambient=True,
     )
     renderer.hybrid_sampling = True
@@ -176,6 +204,15 @@ if __name__ == '__main__':
         'depth_units': 'metres',
         'depth_definition': 'mean valid primary-ray hit distance',
         'depth_miss_value': 'NaN',
+        'depth_statistics': {
+            'mean': 'depth_mean',
+            'std': 'depth_std',
+            'valid_count': 'depth_valid_count',
+            'centre_ray': 'depth_centre_ray',
+            'median': 'depth_median',
+            'p10': 'depth_p10',
+            'p90': 'depth_p90',
+        },
     }
 
     recording = args.mode == 'scripted'
@@ -208,15 +245,16 @@ if __name__ == '__main__':
             if output is not None:
                 pos = agent.position
                 gaze = agent.forward
-                rows.append({
+                row = {
                     'frame': context.frame_count,
                     't': context.total_time,
                     'pos_x': float(pos.x), 'pos_y': float(pos.y), 'pos_z': float(pos.z),
                     'yaw': float(agent.yaw), 'pitch': float(agent.pitch), 'roll': float(agent.roll),
                     'gaze_x': float(gaze.x), 'gaze_y': float(gaze.y), 'gaze_z': float(gaze.z),
                     'visual_output': output.per_cartridge.data.reshape(-1).tolist(),
-                    'depth': np.asarray(output.depth, dtype=np.float32).reshape(-1).tolist(),
-                })
+                }
+                row.update(depth_distribution_stats(output))
+                rows.append(row)
         save_take(rows, layout, meta)
         context.free()
         raise SystemExit
@@ -230,15 +268,16 @@ if __name__ == '__main__':
         if recording and output is not None:
             pos = agent.position
             gaze = agent.forward
-            rows.append({
+            row = {
                 'frame': context.frame_count,
                 't': context.total_time,
                 'pos_x': float(pos.x), 'pos_y': float(pos.y), 'pos_z': float(pos.z),
                 'yaw': float(agent.yaw), 'pitch': float(agent.pitch), 'roll': float(agent.roll),
                 'gaze_x': float(gaze.x), 'gaze_y': float(gaze.y), 'gaze_z': float(gaze.z),
                 'visual_output': output.per_cartridge.data.reshape(-1).tolist(),
-                'depth': np.asarray(output.depth, dtype=np.float32).reshape(-1).tolist(),
-            })
+            }
+            row.update(depth_distribution_stats(output))
+            rows.append(row)
 
         context.display()
 

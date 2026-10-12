@@ -786,6 +786,8 @@ class Renderer:
         count_values = self.eye_buffers['depth_stats_b'].read(count=self._model.size)
         colours = np.frombuffer(colour_bytes, dtype=np.float32).reshape(self._model.size, 4).copy()
         count = count_values[:, 0].copy()
+        centre_ray = count_values[:, 1].copy()
+        centre_ray[centre_ray < 0.0] = np.nan
         valid = count > 0.0
         total = depth_values[:, 0]
         mean = np.full(count.shape, np.nan, dtype=np.float32)
@@ -800,6 +802,7 @@ class Renderer:
             'max': np.where(valid, depth_values[:, 3], np.nan),
             'std': np.sqrt(variance),
             'valid_count': count.astype(np.int32),
+            'centre_ray': centre_ray,
         }
 
     def _read_raw_depth_sync(self) -> np.ndarray:
