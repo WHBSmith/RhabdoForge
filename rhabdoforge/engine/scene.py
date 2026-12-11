@@ -464,6 +464,7 @@ class Asset:
             vertex_colors: Optional[np.ndarray] = None,
             uv_coords: Optional[np.ndarray] = None,
             texture: Optional[Union[Path, str, Image.Image, np.ndarray]] = None,
+            color: Optional[ArrayLike] = None,
             sRGB: bool = True,
             radii: Optional[Union[float, ArrayLike]] = None
         ) -> 'Asset':
@@ -486,6 +487,10 @@ class Asset:
 
         if texture is not None:
             asset.set_texture(texture)
+
+        if color is not None:
+            c = np.asarray(color, dtype=np.float32)
+            asset.set_material(base_color=np.r_[c, 1.0] if c.size == 3 else c)
 
         asset.is_srgb = sRGB
 
@@ -884,13 +889,19 @@ class InstanceGroup(list):
 
 
 class Sky:
-    def __init__(self, texture_path: str | Path = 'assets/textures/sky.exr', max_height: int = 2048):
+    def __init__(self,
+            texture_path: str | Path = 'assets/textures/sky.exr',
+            max_height: int = 2048,
+            scale: float = 1.0,
+            vfov: Optional[float] = None,
+            fill: str = 'black'
+        ):
 
         from rhabdoforge.engine.context import get_context
         get_context()
 
         self._texture_path = resolve_path(texture_path)
-        data = load_exr_equirect(self._texture_path, max_height=max_height)
+        data = load_exr_equirect(self._texture_path, max_height=max_height, scale=scale, vfov=vfov, fill=fill)
         self.sh_coeffs = sh_irradiance(data)
 
         h, w = data.shape[:2]
@@ -1011,16 +1022,33 @@ class Scene:
 
         self._lights_rev += 1
 
-    def add_sky(self, texture_path: str | Path):
-        """Creates and loads a sky texture."""
+    def add_sky(self,
+        texture_path: str | Path,
+        scale: float = 1.0, vfov:
+        Optional[float] = None,
+        sun: bool = True,
+        fill: str = 'black'
+    ):
+        """
+        Creates and loads a sky texture.
 
-        self._sky = Sky(texture_path)
+        Args:
+            scale: radiance multiplier
+            vfov: degrees, for cylindrical panoramas
+            fill: to pad the poles of a cylinder, 'black' or 'edge' (repeat the top/bottom image rows)
+            sun: add a sun disk + light extracted from the brightest pixels (False: sky only, no lights)
+        """
+        self._sky = Sky(texture_path, scale=scale, vfov=vfov, fill=fill)
 
         if self._sun_ref:
 
             self.remove_light(self._sun_ref)    # TODO: using _sun_ref is kinda crappy
 
-            azim, elev, col, intensity, ang_radius = get_exr_sun(self._sky._texture_path)
+            if not sun:
+                self._sun_ref = None
+                return
+
+            azim, elev, col, intensity, ang_radius = get_exr_sun(self._sky._texture_path, vfov=vfov)
             # TODO: intensity is whack, must fix it
             sun = Sun(azimuth=azim, elevation=elev, intensity=1.0, angular_size=ang_radius, color=col)
             self._sun_ref = sun

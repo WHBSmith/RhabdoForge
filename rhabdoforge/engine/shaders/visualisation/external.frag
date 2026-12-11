@@ -36,7 +36,7 @@ uniform int selected_ommatidia[10];
 uniform bool false_colors;
 uniform bool uv_encoding;
 
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
 
 void main() {
     #ifdef OVERLAY_MODE

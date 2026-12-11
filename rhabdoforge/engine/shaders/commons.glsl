@@ -8,14 +8,17 @@ const int RNG_FIBONACCI  = 3;
 const int RNG_HAMMERSLEY = 4;
 const int RNG_SOBOL      = 5;
 
-const int MODE_GAUSSIAN  = 0;
-const int MODE_AIRY      = 1;
-const int MODE_WAVEGUIDE = 2;
-
-// Sensitivity LUT geometry, must match LUT_RANGE / LUT_SIZE in LUTs.py:
+// Sensitivity LUT, should match LUT_RANGE / LUT_SIZE / LUT_MODE_SLOTS in LUTs.py
 const int   LUT_SIZE  = 256;
 const float LUT_RANGE = 4.0;
 const float LUT_SCALE = float(LUT_SIZE - 1) / LUT_RANGE;
+const int   LUT_MODE_SLOTS = 16;   // rhabdomere types a per-type LUT can index
+
+#ifndef MAX_LP_MODES    //  injected by the renderer
+#define MAX_LP_MODES 2
+#endif
+const int N_PUPIL_STEPS   = 8;   // grid steps: dark to lit
+const int N_SACCADE_STEPS = 8;   // grid steps: rest to full saccade
 
 
 const float PI = 3.141592653589793;
@@ -82,19 +85,37 @@ struct RhabdomereStatic {
     float diameter_um;
     uint  metadata;
     float closed_pupil_ratio;      // D rho (light-adapted) / D rho (dark), <= 1 (narrower)
-    float closed_pupil_transmit;   // Peak sensitivity ratio, <= 1 (dimmer)
-    float axial_scale_floor;       // D rho (full axial move) / D rho (rest), <= 1 (narrower)
-    float lateral_clip_enabled;    // 1.0 if this rhabdomere type clips against the lens/aperture (R1-6), 0.0 if not (R7/8)
-}; // 64 bytes
+    float closed_pupil_transmit[3];   // Peak sensitivity ratio per (R, G, B) channel, <= 1 (dimmer)
+    float saccade_ratio_dark;   // D rho (full saccade) / D rho (rest), dark-adapted
+    float saccade_ratio_lit;    // D rho (full saccade) / D rho (rest), light-adapted
+    float lateral_clipping;     // Clipping weight against the lens/aperture, scales with the offset from the bundle centre (0 on axis, 1 farthest)
+
+    // LP modes mixture importance sampling
+    float mode_weight[MAX_LP_MODES];        // Each mode's power fraction at rest/dark (sums to 1)
+    float mode_pupil_ratio[MAX_LP_MODES];   // Each mode's power ratio: light-adapted / dark-adapted
+    float rad_per_hwhm;                     // (unit is dimensionless mode half-width)
+#if (MAX_LP_MODES % 2) == 1
+    float _pad[2];
+#endif
+}; // size: depends on MAX_LP_MODES
 
 // Rhabdomere dynamic
 struct RhabdomereDynamic {
     vec3  curr_direction;
     float curr_adaptation;
     vec2  curr_acc_angles;
-    float optical_scale;
-    float pupil_transmit;
-}; // 32 bytes
+    float saccade_scale;    // RF narrowing from the saccade only (no pupil/clip) for photon concentration
+    float pupil_transmit[3];    // per (R, G, B) channel
+
+    float curr_mode_weight[MAX_LP_MODES]; // Current per-mode mixture proba (sum to 1)
+    float curr_mode_angle[MAX_LP_MODES];  // Current (actuated) per-mode acceptance angle (rad)
+    float curr_saccade_frac;           // Saccade fraction (0 -> 1)
+#if (MAX_LP_MODES % 2) == 0
+    float _pad;
+#else
+    float _pad[3];
+#endif
+}; // size: depends on MAX_LP_MODES
 
 
 // Metadata Unpacking
@@ -129,15 +150,6 @@ struct Point {
     float pad0, pad1;
 };
 
-uniform float airy_lut[LUT_SIZE];
-
-// One profile per rhabdomere type, flat-packed (see LUTs.waveguide_sensitivity_lut)
-// LUT_MODE_SLOTS * LUT_SIZE floats overruns GL_MAX_COMPUTE_UNIFORM_COMPONENTS so... in an SSBO
-#ifdef BINDING_WAVEGUIDE_LUT
-layout(std430, binding = BINDING_WAVEGUIDE_LUT) readonly buffer WaveguideLutBlock { float waveguide_lut[]; };
-#endif
-
-// TODO: Maybe do the same for Airy if we keep it
 
 // =====================================================================================================================
 
@@ -273,85 +285,5 @@ Sampler get_samples(int mode, uint sample_idx, uint nb_samples, uint rhab_idx, u
     return s;
 }
 
-// =====================================================================================================================
-
-float get_sensitivity(int mode, float dx, float dy,
-                      RhabdomereStatic rs, RhabdomereDynamic rd, OmmatidiumStatic os) {
-
-    float g_min = dx / max(rd.curr_acc_angles.x, 1e-15);
-    float g_maj = dy / max(rd.curr_acc_angles.y, 1e-15);
-    float radial_dist = sqrt(g_min*g_min + g_maj*g_maj);
-
-    if (mode == MODE_GAUSSIAN) {
-        return exp(-GAUSS_CONSTANT_K * (radial_dist * radial_dist));
-    }
-
-    // Both LUT modes map 0.0 -> LUT_RANGE FWHM to 0.0 -> (LUT_SIZE - 1),
-    // then lerp between neighbouring samples
-    float float_idx = radial_dist * LUT_SCALE;
-    int   i0 = clamp(int(floor(float_idx)), 0, LUT_SIZE - 1);
-    int   i1 = min(i0 + 1, LUT_SIZE - 1);
-    float t  = fract(float_idx);
-
-#ifdef BINDING_WAVEGUIDE_LUT
-    if (mode == MODE_WAVEGUIDE) {
-        int base = int(unpack_rhab_type(rs.metadata)) * LUT_SIZE;
-        return mix(waveguide_lut[base + i0], waveguide_lut[base + i1], t);
-    }
-#endif
-
-    return mix(airy_lut[i0], airy_lut[i1], t);   // MODE_AIRY
-}
-
-vec3 sampledir_importance(RhabdomereStatic rs, RhabdomereDynamic rd, OmmatidiumStatic os, vec3 T, vec3 B, vec3 F, float u1, float u2, out float weight) {
-
-    float phi = TWOPI * u2;
-    float angle_min = rd.curr_acc_angles.x * sqrt(-log(u1) / GAUSS_CONSTANT_K);
-    float angle_maj = rd.curr_acc_angles.y * sqrt(-log(u1) / GAUSS_CONSTANT_K);
-
-    vec2 p = vec2(tan(angle_min) * cos(phi), tan(angle_maj) * sin(phi));
-
-    float s = sin(os.ioa_tilt), c = cos(os.ioa_tilt);
-    vec2 tp = mat2(c, -s, s, c) * p;
-
-    weight = 1.0; // pure importance sampling: weight is uniform
-    return normalize(mat3(T, B, F) * normalize(vec3(tp, 1.0)));
-}
-
-vec3 sampledir_hybrid(int mode, RhabdomereStatic rs, RhabdomereDynamic rd, OmmatidiumStatic os, vec3 T, vec3 B, vec3 F, float u1, float u2, out float weight) {
-    float phi = TWOPI * u2;
-
-    // Sample a 'proposal' distribution that is wider than the actual acceptance
-    // -> ensures it samples the tails / Airy rings, wide-angle lights, etc
-    float spread_mult = 2.0;
-    float sample_sigma_min = rd.curr_acc_angles.x * spread_mult;
-    float sample_sigma_maj = rd.curr_acc_angles.y * spread_mult;
-
-    // These are the displacement angles to test (raw elliptical radii)
-    float r_min = sample_sigma_min * sqrt(-log(u1) / GAUSS_CONSTANT_K);
-    float r_maj = sample_sigma_maj * sqrt(-log(u1) / GAUSS_CONSTANT_K);
-
-    // Cartesian angles (dx, dy) for this specific ray
-    float dx = r_min * cos(phi);
-    float dy = r_maj * sin(phi);
-
-    // Rhabdomere sensitivity (at this specific sampled angle) -> 'Physical truth'
-    float rhab_sensitivity = get_sensitivity(mode, dx, dy, rs, rd, os);
-
-    // Sampling probability Density (PDF) of the proposal distribution -> likelihood that this ray was picked
-    float p_min = dx / sample_sigma_min;
-    float p_maj = dy / sample_sigma_maj;
-    float pdf = exp(-GAUSS_CONSTANT_K * (p_min*p_min + p_maj*p_maj));
-
-    // weight is truth / sampling
-    weight = rhab_sensitivity / max(pdf, 1e-6);  // avoid /0 in the extreme tails
-
-    // and convert angles to direction vector
-    vec2 p = vec2(tan(dx), tan(dy));
-    float s = sin(os.ioa_tilt), c = cos(os.ioa_tilt);
-    vec2 tp = mat2(c, -s, s, c) * p;
-
-    return normalize(mat3(T, B, F) * normalize(vec3(tp, 1.0)));
-}
 
 #endif // COMMONS_GLSL

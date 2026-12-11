@@ -1,9 +1,9 @@
 #version 430 core
 
-in vec2 v_tex_coord;
-out vec4 f_color;
+layout (location = 0) in vec2 v_tex_coord;
+layout (location = 0) out vec4 f_color;
 
-uniform sampler2D texture_sampler;
+layout (binding = 0) uniform sampler2D texture_sampler;
 uniform bool false_colors;
 uniform bool uv_encoding;
 

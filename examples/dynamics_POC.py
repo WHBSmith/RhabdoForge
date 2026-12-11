@@ -24,7 +24,7 @@ Figure layout:
     A: Schematic placeholder (stimulus, sweep, cartridge)
     B: Pupil state (rows) x condition (cols), mirrored UP/DOWN pooled R1-R6 profiles
     C: Per-rhabdomere decomposition for one exemplar condition
-    D: Scalar summaries: dip depth and UP/DOWN shape divergence
+    D: UP/DOWN centre-of-mass offset of the profile, relative to the 'none' condition
 """
 import numpy as np
 import matplotlib.pyplot as plt
@@ -37,7 +37,7 @@ from scipy.signal import savgol_filter
 from rhabdoforge.compound_eyes import Model
 from rhabdoforge.compound_eyes.helpers.waveguide import WaveguideAcceptance
 from rhabdoforge.compound_eyes.rhabdomeres import drosophila_bundle
-from rhabdoforge.types import WORLD_FORWARD, RHAB_COLOURS, SamplingMode
+from rhabdoforge.types import WORLD_FORWARD, RHAB_COLOURS
 from rhabdoforge.compound_eyes.helpers.alignment import BundlesAligner
 from rhabdoforge.engine import Context, Agent, Scene, Asset
 from rhabdoforge.engine.meshes import plane_geom
@@ -62,7 +62,7 @@ SWEEP_AMPLITUDE = 1.0               # m (travel is +/- this)
 # Forced steady_state_drive per pupil adaptation state
 PUPIL_STATES = {'dark-adapted': 0.0, 'halfway': 0.5, 'light-adapted': 1.0}
 
-CLIP_RATIO = 0.55
+CLIP_RATIO = 0.85
 
 bundle = drosophila_bundle()
 
@@ -117,12 +117,12 @@ def get_context() -> Context:
 
 
 def build_model():
-    """Build the Drosophila eyes model used for every run; pupil state is forced per-run at render time."""
+    """Build the Drosophila eyes model used for every run."""
 
     bundle = drosophila_bundle()
     bundle.clip_ratio = CLIP_RATIO
 
-    bundle.ampl_ax_um = AMP_AX  # axial_scale_floor is baked from this at build time, so it must match the runtime axial amplitude
+    bundle.ampl_ax_um = AMP_AX  # saccade_ratio_dark is baked from this at build time, so it must match the runtime axial amplitude
 
     droso_head_ptich = np.deg2rad(10.1)  # drosophila head pitch in flight
 
@@ -143,7 +143,6 @@ def build_model():
         bundle=bundle,
         acceptance=WaveguideAcceptance(),
         orientation=aligner,
-        neural_superposition=True,
     )
 
     model.refine_superposition(smooth_iters=5, relax=0.8, adjust_scale=True, adjust_anisotropy=True, rewire=True)
@@ -166,7 +165,6 @@ def make_bars(sep_deg):
     thickness = 2.0 * DISTANCE * np.tan(np.radians(BAR_WIDTH_DEG) / 2.0)
     sep_m = 2.0 * DISTANCE * np.tan(np.radians(sep_deg) / 2.0)
     centres = ([-sep_m / 2, +sep_m / 2] if sep_deg > 0 else [0.0])
-    bars_lum = np.ones((32, 32), dtype=np.uint8) * 255
 
     bars = []
     for i, cy in enumerate(centres):
@@ -175,7 +173,7 @@ def make_bars(sep_deg):
         v2 = [+BAR_LENGTH / 2, cy + thickness / 2, -DISTANCE]
         v3 = [+BAR_LENGTH / 2, cy - thickness / 2, -DISTANCE]
         verts, uv, faces = plane_geom(v0, v1, v2, v3)
-        bars.append(Asset.from_arrays(name=f'bar{i}', vertices=verts, faces=faces, uv_coords=uv, texture=bars_lum))
+        bars.append(Asset.from_arrays(name=f'bar{i}', vertices=verts, faces=faces, uv_coords=uv, color=(1, 1, 1)))
 
     return bars
 
@@ -229,11 +227,9 @@ def simulate(model, sep_deg, pupil_drive):
     renderer = Renderer(
         model=model, scene=scene, agent=agent,
         nb_samples=512, time_dithering=True, randomness_mode='Halton',
-        sampling_mode=SamplingMode.Waveguide,
         enable_microsaccades=True,
         enable_ambient=True, enable_direct=True, enable_shadows=False)
 
-    renderer.hybrid_sampling = True         # Needed for Waveguide sampling
     renderer.ambient_intensity = 1.5
     renderer.photon_concentration = 0.0     # isolate RF geometry from the photon-concentration gain
     renderer.pupil_drive = pupil_drive      # fixed light adaptation state
@@ -528,6 +524,13 @@ def updown_shape_divergence(grid, up, down):
     return float(np.mean(np.abs(a - b)) / span)
 
 
+def updown_shift_deg(res, cond):
+    """UP minus DOWN centre-of-mass offset (deg) of the pooled profile, before centring."""
+    gu, up = trace(res, cond, +1, 'pool')
+    gd, dn = trace(res, cond, -1, 'pool')
+    return float(to_deg(profile_centre(gu, up)) - to_deg(profile_centre(gd, dn)))
+
+
 # Figure
 
 def _cell_stats(results, pupil_state, cond):
@@ -546,6 +549,7 @@ def _cell_stats(results, pupil_state, cond):
 
     return {
         'asym': updown_shape_divergence(gu, up, dn),
+        'shift': abs(updown_shift_deg(res2, cond) - updown_shift_deg(res2, 'none')),
         'dip_up': d_up,
         'dip_dn': d_dn,
         'dip': 0.5 * (d_up + d_dn),
@@ -754,8 +758,8 @@ def make_figure(results, s: PlotSettings) -> plt.Figure:
 
     # D: Direction dependence scalar summary
     axD = fig.add_subplot(gsCD[1])
-    _summary_bars(axD, s, stats, cond_names, 'asym',
-                  'Direction dependence', 'UP/DOWN shape $\\Delta$')
+    _summary_bars(axD, s, stats, cond_names, 'shift',
+                  'Direction dependence', 'UP/DOWN offset (deg)')
     axD.set_ylim(0, None)
     axD.yaxis.set_major_locator(MaxNLocator(nbins=4))
 

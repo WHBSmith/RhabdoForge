@@ -8,7 +8,7 @@ from PIL import Image
 from pyglm import glm
 from pytinybvh import BVH, BuildQuality, instance_dtype, Layout, supports_layout
 
-from rhabdoforge.types import RENDERABLE_DTYPE, DIR_LIGHT_DTYPE, POINT_LIGHT_DTYPE, AREA_LIGHT_DTYPE, AssetType
+from rhabdoforge.types import RENDERABLE_DTYPE, AssetType
 from rhabdoforge.engine.scene import MeshAsset, PointsAsset
 from rhabdoforge.engine.resources import write_pytinybvh_preamble, GPUResourceManager, BufferRegistry, TextureRegistry
 
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 TEX_TIERS = (512, 1024, 2048)  # buckets for material textures, each image snaps to the smallest tier it fits in
+LIGHT_SLOT_WORDS = 20  # per-light record size (words)
 
 class SceneBaker:
     """
@@ -32,8 +33,8 @@ class SceneBaker:
 
         self.resource_manager: 'GPUResourceManager' = resource_manager
 
-        self.bvh_buffers: 'BufferRegistry' = BufferRegistry(self.resource_manager)
-        self.light_buffers: 'BufferRegistry' = BufferRegistry(self.resource_manager)
+        self.bvh_buffers: 'BufferRegistry' = BufferRegistry()
+        self.light_buffers: 'BufferRegistry' = BufferRegistry()
         self.scene_textures: 'TextureRegistry' = TextureRegistry(self.resource_manager)
 
         self._nb_dir_lights: int = 0
@@ -63,7 +64,7 @@ class SceneBaker:
         self._push_to_gpu()
 
         if self.scene.sky:
-            self.scene_textures.register_existing('sky_texture', self.scene.sky.texture_id, GL_TEXTURE_2D)
+            self.scene_textures.register_existing('sky_texture', self.scene.sky.texture_id, GL_TEXTURE_2D, unit=0)
 
     def __repr__(self):
         return (f"<SceneBaker | {len(self._blases)} BLAS"
@@ -71,6 +72,14 @@ class SceneBaker:
                 f" | TLAS {'ready' if self._tlas is not None else 'empty'}>")
 
     # Main packing methods
+
+    @staticmethod
+    def _light_slot(light) -> np.ndarray:
+        """A light's packed row, zero-padded to LIGHT_SLOT_WORDS record size."""
+        raw = np.ascontiguousarray(light.pack()).view(np.uint32).ravel()
+        slot = np.zeros(LIGHT_SLOT_WORDS, dtype=np.uint32)
+        slot[:raw.size] = raw
+        return slot
 
     def _pack_lights(self):
 
@@ -82,24 +91,22 @@ class SceneBaker:
         self._nb_point_lights = len(self._point_order)
         self._nb_area_lights = len(self._area_order)
 
-        def _pack_or_update(name, lights, dtype):
-            data = np.concatenate([l.pack() for l in lights]) if lights else np.zeros(1, dtype=dtype)
 
-            if name in self.light_buffers:
-                self.light_buffers[name].resize(len(data), data=data)
-            else:
-                self.light_buffers.allocate(name,
-                                            dtype=dtype,
-                                            count=len(data),
-                                            data=data,
-                                            usage=GL_DYNAMIC_DRAW)
+        all_lights = [*self._dir_order, *self._point_order, *self._area_order]
+        data = (np.concatenate([self._light_slot(l) for l in all_lights]) if all_lights
+                else np.zeros(LIGHT_SLOT_WORDS, dtype=np.uint32))
 
-        _pack_or_update('dir', self._dir_order, DIR_LIGHT_DTYPE)
-        _pack_or_update('point', self._point_order, POINT_LIGHT_DTYPE)
-        _pack_or_update('area', self._area_order, AREA_LIGHT_DTYPE)
+        if 'lights' in self.light_buffers:
+            self.light_buffers['lights'].resize(len(data), data=data)
+        else:
+            self.light_buffers.allocate('lights',
+                                        dtype=np.uint32,
+                                        count=len(data),
+                                        data=data,
+                                        usage=GL_DYNAMIC_DRAW)
 
         self._light_last_rev = {
-            id(l): l.revision for l in (*self._dir_order, *self._point_order, *self._area_order)
+            id(l): l.revision for l in all_lights
         }
 
     @staticmethod
@@ -145,9 +152,8 @@ class SceneBaker:
         img = img.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
 
         if (new_w, new_h) != (tier, tier):
-            canvas = Image.new('RGBA', (tier, tier), (0, 0, 0, 0))
-            canvas.paste(img, (0, 0))
-            img = canvas
+            pad = ((0, tier - new_h), (0, tier - new_w), (0, 0))
+            img = Image.fromarray(np.pad(np.asarray(img), pad, mode='edge'), 'RGBA')  # edge padding so mips don't bleed
 
         return img, (new_w / tier, new_h / tier)
 
@@ -187,8 +193,8 @@ class SceneBaker:
             if not imgs:
                 continue
 
-            array_tex = self.scene_textures.create_array(f'materials_{tier}', tier, tier, len(imgs))
-
+            array_tex = self.scene_textures.create_array(f'materials_{tier}', tier, tier, len(imgs),
+                                                      unit=1 + TEX_TIERS.index(tier))
 
             # Upload 1 texture at a time, copy it into its layer, free it immediately
             for i, img in enumerate(imgs):
@@ -198,13 +204,12 @@ class SceneBaker:
                     repeat=True, dtype=int
                 )
                 self.scene_textures.write_texture_layer(array_tex, temp_tex.handle, tier, tier, i)
-                temp_tex.free()
-
-            if 'temp' in self.scene_textures._textures:
-                del self.scene_textures._textures['temp']
+                self.scene_textures.remove('temp')
 
             self.scene_textures.generate_mipmaps(array_tex)
             self.tex_arrays[tier] = array_tex
+
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT)
 
     def _pack_materials(self):
         """Initial material data packing for all mesh assets into GPU buffers."""
@@ -410,16 +415,16 @@ class SceneBaker:
 
         self._dir_order, self._point_order, self._area_order = new_dir, new_point, new_area
 
-        for name, order in (('dir', self._dir_order),
-                            ('point', self._point_order),
-                            ('area', self._area_order)):
+        section_start = 0
+        for order in (self._dir_order, self._point_order, self._area_order):
 
             for row, light in enumerate(order):
-                if light.revision == self._light_last_rev.get(id(light)):
-                    continue
+                if light.revision != self._light_last_rev.get(id(light)):
+                    raw = np.ascontiguousarray(light.pack()).view(np.uint32).ravel()
+                    self.light_buffers['lights'].write(raw, start=(section_start + row) * LIGHT_SLOT_WORDS)
+                    self._light_last_rev[id(light)] = light.revision
 
-                self.light_buffers[name].write(light.pack(), start=row)
-                self._light_last_rev[id(light)] = light.revision
+            section_start += len(order)
 
     def _sync_materials(self):
 
@@ -462,6 +467,8 @@ class SceneBaker:
                             GL_RGBA, GL_UNSIGNED_BYTE, img.tobytes())
             glBindTexture(GL_TEXTURE_2D_ARRAY, 0)
             self.scene_textures.generate_mipmaps(array_tex)
+
+            glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT)
 
             # Did aspect ratio changed (new image, same slot)? -> refresh uv_scale in the SSBO too
             self._asset_tex_map[asset.id] = (tier, layer, uv_scale)

@@ -27,11 +27,13 @@ from rhabdoforge.geometry.spherical import (
     cartesian_to_spherical, spherical_gradients, angle_to_chord, chord_to_angle, sphere_to_stereo, radius_of_curvature
 )
 from rhabdoforge.compound_eyes.helpers.resampling import SamplingGrid, DiscreteResampler
+from rhabdoforge.compound_eyes.helpers.waveguide import WaveguideAcceptance
 
 if TYPE_CHECKING:
     from rhabdoforge.compound_eyes.model import Model
     from rhabdoforge.compound_eyes.buffers import Buffer
     from rhabdoforge.compound_eyes import RhabdomereBundle
+    from rhabdoforge.compound_eyes.helpers.acceptance import AcceptanceModel
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,20 @@ class BaseView:
     def bundle(self) -> 'RhabdomereBundle':
         """The rhabdomere bundle model."""
         return self.model._bundle
+
+    @property
+    def acceptance_model(self) -> 'AcceptanceModel':
+        """The acceptance-angle model (Snyder/Waveguide/etc) this Model was built with."""
+        return self.model._acceptance_model
+
+    @property
+    def has_waveguide_optics(self) -> bool:
+        return isinstance(self.model._acceptance_model, WaveguideAcceptance)
+
+    @property
+    def max_modes(self) -> int:
+        """Number of per-rhabdomere LP modes the mixture sampler should have."""
+        return self.model._max_modes
 
     @property
     def omm_indices(self) -> np.ndarray:
@@ -250,8 +266,10 @@ class BaseView:
 
     interommatidial_angles = ViewField('ioa_angles', 'ommatidia')
     interommatidial_tilt = ViewField('ioa_tilt', 'ommatidia')
-    acceptance_angles_rest = ViewField('rest_acc_angles', 'rhabdomere')
-    acceptance_angles_current = ViewField('curr_acc_angles', 'rhabdomere')
+    acceptance_angles_rest = ViewField('rest_acc_angles', 'rhabdomere',
+        doc="Rhabdomeres rest acceptance angles Δρ (rad, FWHM), as (minor, major).")
+    acceptance_angles_current = ViewField('curr_acc_angles', 'rhabdomere',
+        doc="Rhabdomeres current acceptance angles (rad, FWHM), as (minor, major): rest values narrowed by pupil, microsaccade and clipping.")
 
     @property
     def hexatic_order(self) -> np.ndarray:

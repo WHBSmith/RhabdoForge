@@ -1,4 +1,4 @@
-#version 330 core
+#version 430 core
 
 layout(location = 0) in vec3 aOffset;     // quad corner offset (in screen px)
 layout(location = 1) in vec3 aColor;
@@ -8,7 +8,7 @@ uniform mat4 uProj;
 uniform vec3 uWorldPos;                    // anchor in world space
 uniform float uScale;                      // pixel -> NDC factor
 
-out vec3 vColor;
+layout(location = 0) out vec3 vColor;
 
 void main() {
     vColor = aColor;

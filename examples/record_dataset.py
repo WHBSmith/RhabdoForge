@@ -9,7 +9,7 @@ from rhabdoforge.compound_eyes import Model
 from rhabdoforge.compound_eyes.rhabdomeres import drosophila_bundle
 from rhabdoforge.compound_eyes.helpers.waveguide import WaveguideAcceptance
 from rhabdoforge.renderers import Renderer
-from rhabdoforge.types import RandomnessMode, SamplingMode
+from rhabdoforge.types import RandomnessMode
 
 
 # Paths are anchored to this repository rather than the process working
@@ -161,7 +161,6 @@ if __name__ == '__main__':
         str(MODEL_ASSET),
         bundle=drosophila_bundle(),
         acceptance=WaveguideAcceptance(),
-        neural_superposition=True,
     )
     model.scale(1e-6)
 
@@ -172,12 +171,10 @@ if __name__ == '__main__':
         nb_samples=SAMPLES_PER_RHABDOMERE,
         time_dithering=True,
         randomness_mode=RandomnessMode.Halton,
-        sampling_mode=SamplingMode.Waveguide,
         enable_microsaccades=ENABLE_DYNAMICS,
         capture_raw_depth=True,
         enable_direct=True, enable_shadows=True, enable_ambient=True,
     )
-    renderer.hybrid_sampling = True
     renderer.pupil_drive = PUPIL_DRIVE if ENABLE_DYNAMICS else None
 
     # Cartridge (post neural-superposition) layout: saved with every take so a

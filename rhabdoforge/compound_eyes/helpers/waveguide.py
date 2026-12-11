@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Tuple, List, Iterator, Optional
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy.optimize import brentq
 from scipy.special import jv, kv, jn_zeros
 
@@ -190,30 +191,30 @@ def mode_profile_2d(x: np.ndarray, y: np.ndarray, u: float, w: float, l: int, or
     return field / np.sqrt(power)
 
 
-def power_in_boundary(u: float, w: float, v_number: float, l: int) -> float:
+def power_in_boundary(u: ArrayLike, w: ArrayLike, v_number: float, l: ArrayLike) -> ArrayLike:
     """
     Fraction of a mode's power travelling inside the rhabdomere boundary (Eq. 25).
     """
     denom = jv(l - 1, u) * jv(l + 1, u)  # negative for bound LP modes
-    return float((w ** 2 / v_number ** 2) * (1.0 - jv(l, u) ** 2 / denom))
+    return (w ** 2 / v_number ** 2) * (1.0 - jv(l, u) ** 2 / denom)
 
 
-def outside_fraction(u: float, w: float, v_number: float, l: int, s_over_b: float) -> float:
+def outside_fraction(u: ArrayLike, w: ArrayLike, v_number: float, l: ArrayLike, s_over_b: float) -> ArrayLike:
     """
     Fraction of a mode's power beyond radius S = s/b, S >= 1 (Stavenga 2004/III Eq. A15).
     """
 
-    def power_beyond(s: float) -> float:
+    def power_beyond(s: float) -> ArrayLike:
         kl, klm1, klp1 = kv(l, w * s), kv(l - 1, w * s), kv(l + 1, w * s)
         return (jv(l, u) / kv(l, w)) ** 2 * (s ** 2 / 2.0) * (klm1 * klp1 - kl ** 2)
 
     # At S = 1, fraction is:  1 - power_in_boundary  (by construction)
     outside_at_1 = 1.0 - power_in_boundary(u, w, v_number, l)
 
-    return float(outside_at_1 * power_beyond(s_over_b) / power_beyond(1.0))
+    return outside_at_1 * power_beyond(s_over_b) / power_beyond(1.0)
 
 
-def g_factor(x: np.ndarray, u: float, w: float, v_number: float, l: int) -> np.ndarray:
+def g_factor(x: np.ndarray, u: ArrayLike, w: ArrayLike, v_number: float, l: ArrayLike) -> np.ndarray:
     """
     Radial coupling factor G(X) of the excitation integral (Eqs. 35a, 35b).
     """
@@ -225,8 +226,8 @@ def g_factor(x: np.ndarray, u: float, w: float, v_number: float, l: int) -> np.n
     return np.where(np.abs(x - u) < 1e-7, g_at_u, g)
 
 
-def pupil_transmittance(u: float, w: float, v_number: float, l: int, b_um: float,
-                        h_um: float, m_s: float = 50.0, a_s: float = 1.0) -> float:
+def pupil_transmittance(u: ArrayLike, w: ArrayLike, v_number: float, l: ArrayLike, b_um: float,
+                        h_um: float, m_s: float = 50.0, a_s: float = 1.0) -> ArrayLike:
     """
     Transmittance of a mode through the pupil mechanism (Stavenga 2004/III Eqs. A15, A16):
 
@@ -237,7 +238,7 @@ def pupil_transmittance(u: float, w: float, v_number: float, l: int, b_um: float
 
     a_s    : pigment's absorption spectrum (Fig. 7) # TODO: digitise a_s instead of defaulting to 1.0?
     """
-    return float(np.exp(-m_s * a_s * outside_fraction(u, w, v_number, l, 1.0 + h_um / b_um)))
+    return np.exp(-m_s * a_s * outside_fraction(u, w, v_number, l, 1.0 + h_um / b_um))
 
 
 
@@ -248,21 +249,31 @@ class RhabdomereModes:
     """
 
     v_number: float
-    mode_p: np.ndarray          # Mode numbers (1-based indexing)
+    mode_p: np.ndarray              # Mode numbers (1-based indexing)
     u: np.ndarray
     w: np.ndarray
-    eta: np.ndarray             # Fraction of the power inside the boundary (per mode)
-    t_p: np.ndarray             # Pupil transmittance (per mode). 1.0 when dark-adapted
-    d_half: float               # Angular half-width (dimensionless D=d/b units)
-    d_sweep: np.ndarray         # Offsets the sensitivity was sampled at (dimensionless D=d/b units)
-    sensitivity: np.ndarray     # Summed angular sensitivity (normalised to the peak)
-    peak_power: float           # Peak pre-normalisation (for comparing across pupil states)
+    eta: np.ndarray                 # Fraction of the power inside the boundary (per mode)
+    t_p: np.ndarray                 # Pupil transmittance (per mode). 1.0 when dark-adapted
+    d_half: float                   # Angular half-width (dimensionless D=d/b units)
+    d_sweep: np.ndarray             # Offsets the sensitivity was sampled at (dimensionless D=d/b units)
+    sensitivity: np.ndarray         # Summed angular sensitivity (normalised to the peak)
+    peak_power: float               # Peak pre-normalisation (for comparing across pupil states)
+    mode_sensitivity: np.ndarray    # Each LP mode's contribution (nb_modes, d_sweep.size)
+    mode_hwhm: np.ndarray           # Each LP mode's half-width (D=d/b units) (nb_modes,)
+    mode_peak: np.ndarray           # Each LP mode's peak contribution (nb_modes,)
 
     @property
     def nb_modes(self) -> int:
         return int(self.mode_p.size)
 
+    def get_mode_hwhm(self, i: int) -> float:
+        return float(self.mode_hwhm[min(i, self.nb_modes - 1)])  # indices clamped to last bound mode
 
+    def get_mode_peak(self, i: int) -> float:
+        return float(self.mode_peak[min(i, self.nb_modes - 1)])
+
+
+@lru_cache(maxsize=2048)
 def solve_modes(
         v_number: float,
         f_number: float,
@@ -312,71 +323,85 @@ def solve_modes(
 
     d_sweep = np.linspace(0.0, SWEEP_MAX_D, SWEEP_NODES)
 
-    u_all, w_all, eta_all, t_all, p_all = [], [], [], [], []
-    sensitivity = np.zeros_like(d_sweep)
-
+    # u, w are each mode's root of the characteristic equation (Eq. 17)
+    p_all, l_all, u_all, w_all = [], [], [], []
     for mode in bound:
-        l, m = mode.l, mode.m
-
         try:
-            u, w = solve_uw(v_number, l, m)
+            u, w = solve_uw(v_number, mode.l, mode.m)
         except ValueError:
             continue
-
-        eta = power_in_boundary(u, w, v_number, l)
-        t_p = 1.0 if not np.isfinite(h_um) else pupil_transmittance(u, w, v_number, l, b, h_um)
-
-        g = g_factor(x, u, w, v_number, l)
-
-        # Excitation coefficient (Eq. 34), tip in the focal plane (Z=0, van Hateren 1984)
-        c_p = 2.0 if l == 0 else 1.0
-        norm = (w / v_number) * math.sqrt(2.0 / (c_p * abs(jv(l - 1, u) * jv(l + 1, u))))
-
-        # Weight each mode:
-        #     P_eff = P_exc * T_p(h) * eta_p (Stavenga 2004/III Eq. A19)
-        #   -> higher-order modes drop out first
-        integral = (jv(l, np.outer(d_sweep, x)) * (g * x * wt * phase)).sum(axis=1)  # (sweep, quad) -> (sweep,)
-        sensitivity += t_p * eta * norm ** 2 * np.abs(integral) ** 2
-
-        u_all.append(u), w_all.append(w), eta_all.append(eta), t_all.append(t_p), p_all.append(mode.p)
+        p_all.append(mode.p), l_all.append(mode.l), u_all.append(u), w_all.append(w)
 
     if not p_all:
         raise ValueError(f'no bound modes converged at V={v_number:.4f}')
 
-    peak = float(sensitivity.max())
+    l = np.asarray(l_all)   # (M,)
+    u = np.asarray(u_all)   # (M,)
+    w = np.asarray(w_all)   # (M,)
+
+    eta = power_in_boundary(u, w, v_number, l)
+    t_p = np.ones_like(u) if not np.isfinite(h_um) else pupil_transmittance(u, w, v_number, l, b, h_um)
+
+    # Excitation coefficient (Eq. 34), tip in the focal plane (Z=0, van Hateren 1984)
+    c_p = np.where(l == 0, 2.0, 1.0)
+    norm = (w / v_number) * np.sqrt(2.0 / (c_p * np.abs(jv(l - 1, u) * jv(l + 1, u))))
+
+    g = g_factor(x, u[:, None], w[:, None], v_number, l[:, None])   # (M, quad)
+
+    # Weight each mode:
+    #     P_eff = P_exc * T_p(h) * eta_p (Stavenga 2004/III Eq. A19)
+    #   -> higher-order modes drop out first
+    bessel = jv(l[:, None, None], np.outer(d_sweep, x)[None, :, :])      # (M, sweep, quad)
+    integral = (bessel * (g * x * wt * phase)[:, None, :]).sum(axis=-1)  # (M, sweep)
+    mode_sensitivity = t_p[:, None] * eta[:, None] * norm[:, None] ** 2 * np.abs(integral) ** 2  # (M, sweep)
+    total_sensitivity = mode_sensitivity.sum(axis=0)
+
+    peak = float(total_sensitivity.max())
     if peak <= 0.0:
         raise ValueError(f'pupil absorbs all power at V={v_number:.4f}, h={h_um}')
+
+    mode_peak = mode_sensitivity.max(axis=1)
+    mode_hwhm = np.empty_like(mode_peak)
+    for i in range(mode_peak.size):
+        try:
+            mode_hwhm[i] = half_width(d_sweep, mode_sensitivity[i]) if mode_peak[i] > 0.0 else SWEEP_MAX_D
+        except ValueError:
+            mode_hwhm[i] = SWEEP_MAX_D
 
     return RhabdomereModes(
         v_number=v_number,
         mode_p=np.asarray(p_all, dtype=np.int32),
-        u=np.asarray(u_all),
-        w=np.asarray(w_all),
-        eta=np.asarray(eta_all),
-        t_p=np.asarray(t_all),
-        d_half=half_width(d_sweep, sensitivity),
+        u=u,
+        w=w,
+        eta=eta,
+        t_p=t_p,
+        d_half=half_width(d_sweep, total_sensitivity),
         d_sweep=d_sweep,
-        sensitivity=sensitivity / peak,
+        sensitivity=total_sensitivity / peak,
         peak_power=peak,
+        mode_sensitivity=mode_sensitivity,
+        mode_hwhm=mode_hwhm,
+        mode_peak=mode_peak,
     )
 
 
 def half_width(d_sweep: np.ndarray, sensitivity: np.ndarray) -> float:
     """
-    FWHM of the angular sensitivity measured from its peak (not the on-axis value
-    because a multi-mode profile can be double-peaked off-axis)
+    FWHM of the angular sensitivity measured outward from the peak.
+    (a multi-mode profile can be double-peaked off-axis and a mode's contribution is exactly 0 on-axis)
     """
 
-    peak = sensitivity.max()
+    peak_idx = int(np.argmax(sensitivity))
+    peak = sensitivity[peak_idx]
     if peak <= 0.0:
         raise ValueError('angular sensitivity has no power')
 
     normalised = sensitivity / peak
-    below = np.flatnonzero(normalised < 0.5)
+    below = np.flatnonzero(normalised[peak_idx:] < 0.5)
     if below.size == 0:
         raise ValueError('sensitivity does not fall to half max within the sweep range')
 
-    i = int(below[0])
+    i = peak_idx + int(below[0])
     y0, y1 = normalised[i - 1], normalised[i]
     t = (y0 - 0.5) / max(y0 - y1, 1e-12)
     return float(d_sweep[i - 1] + t * (d_sweep[i] - d_sweep[i - 1]))
@@ -425,32 +450,62 @@ def _bilinear(x_grid: np.ndarray, y_grid: np.ndarray, table: np.ndarray,
     return rows[i, cols] * (1.0 - t) + rows[i + 1, cols] * t
 
 
-@lru_cache(maxsize=8192)
-def _solve_scalar(attr: str, v_number: float, f_number: float, diameter_um: float,
-                  wavelength_um: float, h_um: float, defocus_um: float, focal_um: float) -> float:
+def _solve_scalar(
+        attr: str,
+        v_number: float,
+        f_number: float,
+        diameter_um: float,
+        wavelength_um: float,
+        h_um: float,
+        defocus_um: float,
+        focal_um: float,
+        mode: Optional[int] = None
+    ) -> float:
     """
-    One scalar attribute of a mode solve (baking passes share the rest state so it's lru-cached).
+    One scalar attribute of a (cached) mode solve.
     """
-    modes = solve_modes(v_number, f_number, diameter_um, wavelength_um,
-                        h_um=h_um, defocus_um=defocus_um, focal_um=focal_um)
+    modes = solve_modes(
+        v_number=v_number,
+        f_number=f_number,
+        diameter_um=diameter_um,
+        wavelength_um=wavelength_um,
+        h_um=h_um,
+        defocus_um=defocus_um,
+        focal_um=focal_um
+    )
+    if mode is not None:
+        return getattr(modes, f'get_{attr}')(mode)
     return float(getattr(modes, attr))
 
 
-def solve_per_lens(attr: str, f_number: np.ndarray, focal_um: np.ndarray, *,
-                   v_number: float, diameter_um: float, wavelength_um: float,
-                   h_um: float = np.inf, defocus_um: float = 0.0) -> np.ndarray:
+def solve_per_lens(
+        attr: str,
+        f_number: np.ndarray,
+        focal_um: np.ndarray,
+        *,
+        v_number: float,
+        diameter_um: float,
+        wavelength_um: float,
+        h_um: float = np.inf,
+        defocus_um: float = 0.0,
+        ref_focal_um: Optional[float] = None,
+        shift_um: float = 0.0,
+        mode: Optional[int] = None
+    ) -> np.ndarray:
     """
     Per-lens value of a scalar 'RhabdomereModes' attribute (for one rhabdomere type).
 
     Solving per lens is way too slow, so solve on a grid spanning the (F-number, focal length)
     values the eye has and interpolate.
+
     """
     fn_grid = _interp_grid(f_number)
     f_grid = _interp_grid(focal_um)
 
     table = np.array([
-        [_solve_scalar(attr, v_number, float(fn), diameter_um, wavelength_um,
-                       h_um, defocus_um, float(fl))
+        [_solve_scalar(attr, v_number, float(fn), diameter_um, wavelength_um, h_um,
+                       defocus_um * (float(fl) / ref_focal_um if ref_focal_um else 1.0) + shift_um,
+                       float(fl), mode)
          for fl in f_grid]
         for fn in fn_grid
     ])
@@ -468,7 +523,7 @@ class WaveguideAcceptance:
     Δρ from the [facet lens - rhabdomere waveguide] overlap integral (Stavenga 2003a).
 
     Sums the excited power (inside the rhabdomere boundary) of all bound LP modes,
-    and takes the half-width of the resulting angular sensitivity.
+    and converts the half-width of the resulting angular sensitivity to an acceptance angle (FWHM).
 
     Note: this is isotropic (minor == major), per-axis RF anisotropy comes from the lattice    # TODO: Decide if it's worth keeping
     """
@@ -484,6 +539,7 @@ class WaveguideAcceptance:
         wavelengths = np.asarray(rhab_optics.wavelength_um, dtype=np.float64)
 
         defocus = float(rhab_optics.defocus_um)
+        ref_focal = rhab_optics.ref_focal_um
 
         rho = np.empty((f.size, d_rhab.size), dtype=np.float32)
 
@@ -494,7 +550,7 @@ class WaveguideAcceptance:
                                     v_number=float(v_number[r]),
                                     diameter_um=d_val,
                                     wavelength_um=float(wavelengths[r]),
-                                    defocus_um=defocus)
+                                    defocus_um=defocus, ref_focal_um=ref_focal)
 
             rho[:, r] = to_angle(d_half, d_val, f)
 

@@ -1,8 +1,9 @@
 #version 430 core
-in vec2 v_tex_coord;
-out vec4 f_color;
 
-uniform sampler2D hdr_scene;
+layout (location = 0) in vec2 v_tex_coord;
+layout (location = 0) out vec4 f_color;
+
+layout (binding = 0) uniform sampler2D hdr_scene;
 uniform float exposure;
 
 float aces_scalar(float x) {

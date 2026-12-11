@@ -6,13 +6,12 @@ from rhabdoforge.compound_eyes.rhabdomeres import drosophila_bundle, honeybee_bu
 from rhabdoforge.compound_eyes.helpers.waveguide import WaveguideAcceptance
 from rhabdoforge.renderers import Renderer
 from rhabdoforge.interactive.debug import DebugBox, AxesGizmo
-from rhabdoforge.renderers.helpers import VisualOutput
-from rhabdoforge.types import RandomnessMode, SamplingMode
+from rhabdoforge.types import RandomnessMode
 
 
 if __name__ == "__main__":
 
-    SAMPLES_PER_RHABDOMERE = 64
+    SAMPLES_PER_RHABDOMERE = 32
     HEADLESS = False
     BATCH_SIZE = 1000
     SHOW_DEBUG_OBJECTS = False
@@ -37,17 +36,18 @@ if __name__ == "__main__":
     seville = Asset.from_file(name='seville', file_path='assets/environments/seville_filtered.ply')
     scene.add_instance(seville)
 
+    # # Or a gltf scene from Sketchfab: https://sketchfab.com/3d-models/realistic-grass-pack-for-games-free-9b958d613e9a44dbba580748e7a1789c
+    # scene.load('C:/Users/flolm/Downloads/plants_scene_free/scene.gltf')
 
-    # Create a mesh asset from raw vertex and index data
-    cube_positions, cube_uvs = np.split(CUBE_VERTICES.reshape(-1, 5), [3], axis=1)
-    cube_faces = CUBE_INDICES.reshape(-1, 3)
-    crate = Asset.from_arrays(name='crate', vertices=cube_positions, faces=cube_faces, uv_coords=cube_uvs, texture='assets/textures/wood.jpg', sRGB=False)
+    # # Create a mesh asset from raw vertex and index data
+    # cube_positions, cube_uvs = np.split(CUBE_VERTICES.reshape(-1, 5), [3], axis=1)
+    # cube_faces = CUBE_INDICES.reshape(-1, 3)
+    # crate = Asset.from_arrays(name='crate', vertices=cube_positions, faces=cube_faces, uv_coords=cube_uvs, texture='assets/textures/wood.jpg', sRGB=False)
 
-
-    # Add multiple instances of the same asset
-    # crate_instance_1 = scene.add_instance(asset=crate, transform=(-3.0, 0.0, 0.0))
-    # crate_instance_2 = scene.add_instance(asset=crate, transform=(3.0, 0.0, 0.0))
-    # crate_instance_3 = scene.add_instance(asset=crate, transform=(0.0, 0.0, 2.0), dynamic=True)  # this one can move
+    # # Add multiple instances of the same asset
+    # crate_instance_1 = scene.add_instance(asset=crate, transform=(-3.0, 0.0, 4.0))
+    # crate_instance_2 = scene.add_instance(asset=crate, transform=(3.0, 0.0, 4.0))
+    # crate_instance_3 = scene.add_instance(asset=crate, transform=(0.0, 0.0, 6.0), dynamic=True)  # this one can move
 
 
     # Setup compound eyes model
@@ -59,18 +59,14 @@ if __name__ == "__main__":
             scaffold_file,
             bundle=drosophila_bundle(),
             acceptance=WaveguideAcceptance(),
-            neural_superposition=True,
         )
 
     else:
-
         scaffold_file = 'assets/honeybee_scaffold_s10.npz'
 
         model = Model.from_file(
             scaffold_file,
             bundle=honeybee_bundle(),
-            acceptance=WaveguideAcceptance(),
-            neural_superposition=False,
         )
 
     model.scale(1e-6)   # model constructs in micrometers
@@ -79,21 +75,19 @@ if __name__ == "__main__":
     # model.tau_membrane = 0.012
 
     # Setup the agent
-    agent = Agent(position=(0.0, 0.0, 4.0))
+    agent = Agent(position=(0.0, 0.0, 0.0))
 
     # Setup the renderer
     renderer = Renderer(
         model=model, scene=scene, agent=agent,
+        max_bounces=0,      # changing this enables Path Tracing
         nb_samples=SAMPLES_PER_RHABDOMERE,
         time_dithering=True,
         randomness_mode=RandomnessMode.Halton,
-        sampling_mode=SamplingMode.Waveguide if USE_DROSO_MODEL else SamplingMode.Gaussian,
         enable_microsaccades=True if USE_DROSO_MODEL else False,
         enable_direct=True, enable_shadows=True, enable_ambient=True,
         track_history=HEADLESS,   # history tracking is disk-backed (avoids blowing up RAM on long headless runs)
     )
-
-    renderer.hybrid_sampling = True if USE_DROSO_MODEL else False
 
     # Example: add debug objects (wireframes, grid etc)
     if SHOW_DEBUG_OBJECTS:
@@ -136,7 +130,7 @@ if __name__ == "__main__":
 
     if not HEADLESS:
         # Interactive mode
-        while context.run_interactive(use_dashboard=False):
+        while context.run_interactive(use_dashboard=True):
 
             context.input()  # processes inputs from keyboard / gamepad etc (optional)
 
@@ -154,8 +148,8 @@ if __name__ == "__main__":
 
         for dt in context.run_headless(BATCH_SIZE):
 
-            # Move the agent forward at 0.5 m/s and yaw at 25 deg/s
-            agent.translate(agent.forward * 0.5 * dt).rotate(yaw=25.0 * dt, degrees=True)
+            # Move the agent forward at 0.1 m/s and yaw at 25 deg/s
+            agent.translate(agent.forward * 0.1 * dt).rotate(yaw=25.0 * dt, degrees=True)
 
             # Render one biological step (renderer's track_history=True means data is written on disk in a temp file)
             renderer.step()

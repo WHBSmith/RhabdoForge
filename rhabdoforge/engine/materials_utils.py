@@ -107,9 +107,20 @@ def chirp_texture(resolution: int, f_start: float, f_end: float, phase: float, a
     return pattern
 
 
-def load_exr_equirect(input_path: str | Path, max_height: int = 2048) -> np.ndarray:
+def load_exr_equirect(
+        input_path: str | Path,
+        max_height: int = 2048,
+        scale: float = 1.0,
+        vfov: float | None = None,
+        fill: str = 'black'
+    ) -> np.ndarray:
     """
     Load an HDR equirectangular EXR as a linear float32 RGB array (H, W, 3). No tonemapping.
+
+    Args:
+        scale: multiplies radiance
+        vfov: degrees, treat the image as a cylinder and pad the poles with 'fill'
+        fill: 'black', or 'edge' (repeat the image's top/bottom rows)
     """
 
     import os
@@ -130,10 +141,32 @@ def load_exr_equirect(input_path: str | Path, max_height: int = 2048) -> np.ndar
     img = np.ascontiguousarray(img, dtype=np.float32)   # just to be sure
 
     MAX_RADIANCE = 1.0e4
-    img = np.nan_to_num(img, nan=0.0, posinf=MAX_RADIANCE, neginf=0.0)
-    img = np.clip(img, 0.0, MAX_RADIANCE).astype(np.float32)
+    img = np.nan_to_num(img, nan=0.0, posinf=np.finfo(np.float32).max, neginf=0.0)
+    img = np.clip(img * scale, 0.0, MAX_RADIANCE).astype(np.float32)
 
     h, w = img.shape[:2]
+
+    if fill not in ('black', 'edge'):
+        raise ValueError(f"fill must be 'black' or 'edge', got {fill!r}")
+
+    if vfov is not None:
+
+        full_h = int(round(w / 2))
+        span_h = max(1, min(full_h, int(round(full_h * vfov / 180.0))))
+
+        if span_h != h:
+            img = cv2.resize(img, (w, span_h), interpolation=cv2.INTER_AREA)
+
+        top = (full_h - span_h) // 2
+        canvas = np.zeros((full_h, w, 3), np.float32)
+        canvas[top:top + span_h] = img
+
+        if fill == 'edge':
+            canvas[:top] = img[0]
+            canvas[top + span_h:] = img[-1]
+
+        img, h = canvas, full_h
+
     if h > max_height:
         new_h = max_height
         new_w = int(round(w * new_h / h))
@@ -194,7 +227,12 @@ def constant_sh(bg_color: Sequence[float]) -> np.ndarray:
     return c
 
 
-def get_exr_sun(exr_path: str | Path, sun_percentile: float = 99.95)-> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def get_exr_sun(
+        exr_path: str | Path,
+        sun_percentile: float = 99.95,
+        vfov: float | None = None
+    )-> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+
     import os
     os.environ['OPENCV_IO_ENABLE_OPENEXR'] = '1'
     import cv2
@@ -212,17 +250,20 @@ def get_exr_sun(exr_path: str | Path, sun_percentile: float = 99.95)-> Tuple[np.
 
     # Pixel -> direction
     phi = (cx / W - 0.5) * 2.0 * np.pi
-    theta = (0.5 - cy / H) * np.pi
+    span = np.pi if vfov is None else np.radians(vfov)    # vertical extent
+
+    theta = (0.5 - cy / H) * span
     azimuth = np.degrees(np.arctan2(np.sin(phi) * np.cos(theta), np.cos(phi) * np.cos(theta)))
     elevation = np.degrees(np.arcsin(np.clip(np.sin(theta), -1.0, 1.0)))
 
     # Sun radiance -> directional-light colour & intensity (solid-angle weighted)
-    sin_t = np.sin((np.arange(H) + 0.5) / H * np.pi)[:, None]      # equirect area weight
+    sin_t = np.cos((0.5 - (np.arange(H) + 0.5) / H) * span)[:, None]      # equirect area weight
     w = mask * sin_t
     sun_rgb = (img * w[..., None]).reshape(-1, 3).sum(0) / max(w.sum(), 1e-6)
 
     intensity = np.max(sun_rgb)
     color = sun_rgb / max(intensity, 1e-6)
-    ang_radius = np.sqrt(mask.sum() / np.pi) / H * np.pi     # rough disk radius (rad)
+
+    ang_radius = np.sqrt(mask.sum() / np.pi) / H * span     # Disk radius (radians)
 
     return azimuth, elevation, color, intensity, ang_radius

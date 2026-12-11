@@ -1,9 +1,9 @@
-#version 330 core
+#version 430 core
 
-in vec2 TexCoords;
-out vec4 color;
+layout (location = 0) in vec2 TexCoords;
+layout (location = 0) out vec4 color;
 
-uniform sampler2D fontAtlas;
+layout (binding = 0) uniform sampler2D fontAtlas;
 uniform vec4 textColor;
 
 void main() {

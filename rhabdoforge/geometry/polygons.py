@@ -63,6 +63,47 @@ class Polygon2D:
         return signed_distance(points2d=points2d, domain=self)
 
 
+class RingPolygon2D(Polygon2D):
+    """
+    Polygon2D whose boundary is an arbitrary (possibly non-convex) simple closed ring.
+    """
+
+    def __init__(self, ring: ArrayLike, n_dense: int = 4000):
+        from matplotlib.path import Path
+
+        ring = np.asarray(ring, dtype=float)
+        super().__init__(ring, ring, ConvexHull(ring))
+
+        self._path = Path(np.vstack([ring, ring[:1]]), closed=True)
+
+        # dense samples of the ring for distances
+        closed = np.vstack([ring, ring[:1]])
+        seg = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+
+        s = np.r_[0.0, np.cumsum(seg)]
+        t = np.linspace(0.0, s[-1], n_dense, endpoint=False)
+
+        self._dense = np.column_stack([np.interp(t, s, closed[:, 0]), np.interp(t, s, closed[:, 1])])
+        self._ring_tree = cKDTree(self._dense)
+
+    def inside(self, points2d: ArrayLike, buffer: float = 0.0) -> np.ndarray:
+
+        points2d = np.atleast_2d(np.asarray(points2d, dtype=float))
+        inside = self._path.contains_points(points2d)
+
+        if buffer > 0:
+            out = np.where(~inside)[0]
+            if len(out):
+                inside[out] = self._ring_tree.query(points2d[out])[0] < buffer
+
+        return inside
+
+    def signed_distance(self, points2d: ArrayLike) -> np.ndarray:
+        points2d = np.atleast_2d(np.asarray(points2d, dtype=float))
+        d = self._ring_tree.query(points2d)[0]
+        return np.where(self._path.contains_points(points2d), -d, d)
+
+
 # Some indexing helpers
 
 def pack_edge_keys(i: ArrayLike, j: ArrayLike, big: int) -> np.ndarray:

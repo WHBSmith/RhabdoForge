@@ -1,7 +1,7 @@
-#version 330 core
+#version 430 core
 
 layout (location = 0) in vec4 vertex; // x, y, u, v
-out vec2 TexCoords;
+layout (location = 0) out vec2 TexCoords;
 
 uniform mat4 projection;
 

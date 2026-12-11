@@ -1,7 +1,7 @@
-#version 330 core
+#version 430 core
 
-in vec3 vColor;
-out vec4 FragColor;
+layout (location = 0) in vec3 vColor;
+layout (location = 0) out vec4 FragColor;
 
 uniform float uAlpha;
 

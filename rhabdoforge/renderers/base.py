@@ -7,21 +7,27 @@ import glfw
 from pathlib import Path
 import random
 import numpy as np
+from numpy.typing import ArrayLike
+from rhabdoforge.compound_eyes.helpers.spectral import RGB_NM
 from pyglm import glm
 from pytinybvh import BVH
 
 from rhabdoforge.types import (
-    EyeOutput, OmmatidiaProjection, OverlayColormap, DisplayMode, RandomnessMode, SamplingMode, to_enum, OMM_STATIC_DTYPE,
-    OMM_DYNAMIC_DTYPE, RHAB_STATIC_DTYPE, RHAB_DYNAMIC_DTYPE
+    to_enum,
+    EyeOutput, OmmatidiaProjection, OverlayColormap, DisplayMode, RandomnessMode, SamplingTarget, ReadbackMode,
+    OMM_STATIC_DTYPE, OMM_DYNAMIC_DTYPE
 )
-from rhabdoforge.LUTs import airy_sensitivity_lut, waveguide_sensitivity_lut
+from rhabdoforge.LUTs import (
+    LUT_SIZE, LUT_MODE_SLOTS, N_PUPIL_STEPS, N_SACCADE_STEPS,
+    gaussian_sensitivity_lut, waveguide_sensitivity_LUT, waveguide_modes_LUT, invert_lut_cdf
+)
 from rhabdoforge.engine.meshes import CONE_VERTICES, SPHERE_VERTICES
 from rhabdoforge.engine.resources import (
     ShaderProgram, GPUResourceManager, BufferRegistry, UniformRegistry, TextureRegistry, HDRRenderTarget,
-    TextureViewer, StaticRenderTarget
+    TextureViewer, StaticRenderTarget, TEX_UNIT_MODE_LUT
 )
 from rhabdoforge.engine.materials_utils import constant_sh
-from rhabdoforge.renderers.baking import SceneBaker, TEX_TIERS
+from rhabdoforge.renderers.baking import SceneBaker
 from rhabdoforge.renderers.helpers import VisualOutput, HistoryRecorder
 
 if TYPE_CHECKING:
@@ -33,6 +39,12 @@ if TYPE_CHECKING:
 
 
 WORKGROUPS_DYNAMICS = 64
+
+# Eye SSBOs
+DISPATCH_BUFFERS = ('rays_intermediate', 'rhab_static', 'omm_static', 'rhab_dynamic', 'sensitivity_iCDF_LUT')
+REDUCTION_BUFFERS = ('rays_intermediate', 'rhab_static', 'colors', 'depth', 'depth_stats_b', 'ema_state', 'rhab_dynamic')
+DYNAMICS_BUFFERS = ('rhab_static', 'omm_static', 'ema_state', 'rhab_dynamic', 'omm_dynamic', 'mode_hwhm')
+EYEMESH_BUFFERS = ('rhab_static', 'omm_static', 'rhab_dynamic', 'omm_dynamic', 'colors')
 
 
 def query_available_VRAM() -> int:
@@ -75,7 +87,9 @@ class Renderer:
                  time_dithering: bool = True,
                  nb_samples: int = 256,
                  randomness_mode: Union[int, str, RandomnessMode] = RandomnessMode.Pseudo,
-                 sampling_mode: Union[int, str, SamplingMode] = SamplingMode.Gaussian,
+                 readback_mode: Union[int, str, ReadbackMode] = ReadbackMode.Wait,
+                 custom_lut: Optional[ArrayLike] = None,
+                 channel_wavelengths_nm: Optional[ArrayLike] = RGB_NM,
                  panoramic_resolution: Optional[Tuple[int, int]] = (1024, 512),
                  batch_size: int = 1,
                  track_history: bool = False,
@@ -102,6 +116,9 @@ class Renderer:
         self._model: 'Model' = model
         self.agent: 'Agent' = agent
 
+        # this needs to be baked before the GPU upload
+        self._model.set_channel_wavelengths(channel_wavelengths_nm)
+
         self._context.renderer = self
 
         # Track view matrices for parciminious updates
@@ -115,10 +132,21 @@ class Renderer:
         self._samples_per_rhab: int = 1     # number of rays per rhabdomere
         self._samples_per_px: int = 1       # number of rays per pixel (third person visualisation only)
         self._noise_threshold = 0.05
-        self._use_hybrid_sampling = False
         self._randomness_mode = to_enum(randomness_mode, RandomnessMode)
-        self._sampling_mode = to_enum(sampling_mode, SamplingMode)
         self._capture_raw_depth = capture_raw_depth
+        self.readback_mode = readback_mode
+
+        if custom_lut is not None:
+            self._custom_lut = np.asarray(custom_lut, dtype=np.float64)
+            self._sampling_target = SamplingTarget.Custom
+        else:
+            self._custom_lut = None
+            self._sampling_target = SamplingTarget.Waveguide if model.has_waveguide_optics else SamplingTarget.Gaussian
+
+        if self._sampling_target != SamplingTarget.Gaussian:
+            self._sampling_strategy: str = 'SAMPLER_LUT'
+        else:
+            self._sampling_strategy: str = 'SAMPLER_PURE_IMPORTANCE'
 
         # Render surfaces and related things
         self._bg_col_linear = tuple(c ** 2.2 for c in self.scene.background_color)  # TODO: what if already linear
@@ -141,6 +169,7 @@ class Renderer:
 
         # Get workable memory sizes
         self._max_ssbo_bytes = glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE)
+        self._max_compute_ssbo_blocks = glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS)
         self._batch_size, self._samples_per_rhab = self._safe_samples_lim(
             batch_size, nb_samples, prioritize_batch=True
         )
@@ -153,8 +182,9 @@ class Renderer:
         self._lights_uniforms = UniformRegistry()
         self._scene_uniforms = UniformRegistry()
 
-        self.eye_buffers: 'BufferRegistry' = BufferRegistry(self._resource_manager)
+        self.eye_buffers: 'BufferRegistry' = BufferRegistry()
         self._projection_textures: 'TextureRegistry' = TextureRegistry(self._resource_manager)
+        self._eye_textures: 'TextureRegistry' = TextureRegistry(self._resource_manager)
 
         # Store local attributes to sync with uniforms
 
@@ -191,7 +221,7 @@ class Renderer:
         # Other visualisation state and parameters stuff
         self._projection_mode = OmmatidiaProjection.Position
         self._output_mode: 'EyeOutput' = EyeOutput.Cartridge
-        self._tiled_mode = True
+        self._tiled_mode = False
         self._lum_ref = 1.0             # target operating-point luminance (scene-dependant)
         self._noise_threshold = 0.05
         self._trigger_delay = 0.008     # reflex arc onset latency (s), Juusola 2017 Appendix 8
@@ -214,13 +244,7 @@ class Renderer:
 
             # Sky params
             use_sky=using_sky,
-            sky_texture=self._baker.scene_textures['sky_texture'].unit if using_sky else 0,
             sh_irradiance_coeffs=self.scene.sky.sh_coeffs if using_sky else constant_sh(self.scene.background_color),
-
-
-            # One material texture array per size tier
-            **{f'scene_textures_{i}': self._baker.tex_arrays[tier].unit if tier in self._baker.tex_arrays else 0
-               for i, tier in enumerate(TEX_TIERS)}
         )
 
         self._lights_uniforms.update(
@@ -263,7 +287,7 @@ class Renderer:
 
         # SSBOs
         self.eye_buffers.allocate('rhab_static',
-                                  dtype=RHAB_STATIC_DTYPE,
+                                  dtype=self._model.buffer.rhabdomere_static.dtype,
                                   count=self._model.size,
                                   data=self._model.buffer.rhabdomere_static,
                                   usage=GL_STATIC_DRAW)
@@ -273,7 +297,7 @@ class Renderer:
                                   data=self._model.buffer.ommatidia_static,
                                   usage=GL_STATIC_DRAW)
         self.eye_buffers.allocate('rhab_dynamic',
-                                  dtype=RHAB_DYNAMIC_DTYPE,
+                                  dtype=self._model.buffer.rhabdomere_dynamic.dtype,
                                   count=self._model.size,
                                   data=self._model.buffer.rhabdomere_dynamic,
                                   usage=GL_DYNAMIC_DRAW)
@@ -288,14 +312,29 @@ class Renderer:
                                   usage=GL_DYNAMIC_DRAW)
         self.eye_buffers['ema_state'].reset()
 
-        # Wave optics SSBO if needed
-        waveguide_lut = self._get_waveguide_lut()
+        mode_profiles, mode_hwhm = self._bake_mode_LUTs()
+        sensitivity_iCDF_LUT = self._bake_sensitivity_LUT()
 
-        self.eye_buffers.allocate('waveguide_lut',
+        self._eye_textures.allocate_2d('mode_profiles',
+                                       width=mode_profiles.shape[1],
+                                       height=mode_profiles.shape[0],
+                                       image_data=mode_profiles,
+                                       channels=1,
+                                       nearest=True,
+                                       unit=TEX_UNIT_MODE_LUT)
+
+        self.eye_buffers.allocate('sensitivity_iCDF_LUT',
                                   dtype=np.float32,
-                                  count=waveguide_lut.size,
-                                  data=waveguide_lut,
+                                  count=sensitivity_iCDF_LUT.size,
+                                  data=sensitivity_iCDF_LUT,
                                   usage=GL_STATIC_DRAW)
+
+        self.eye_buffers.allocate('mode_hwhm',
+                                  dtype=np.float32,
+                                  count=mode_hwhm.size,
+                                  data=mode_hwhm,
+                                  usage=GL_STATIC_DRAW)
+
         self.eye_buffers.allocate('rays_intermediate',
                                   dtype=np.dtype([
                                       ('color_weight', np.float32, (4,)),
@@ -322,9 +361,9 @@ class Renderer:
 
         # All buffers allocated (baker ones + eye_buffers ones): Compile the main shaders
         self._current_defines = self._collect_defines()
-        self.dispatch_shader = ShaderProgram(comp_path='shaders/dispatch.comp', defines=self._current_defines)
-        self.reduction_shader = ShaderProgram(comp_path='shaders/reduction.comp', defines=self._current_defines)
-        self.dynamics_shader = ShaderProgram(comp_path='shaders/dynamics.comp', defines=self._current_defines)
+        self.dispatch_shader = self._compile_dispatch_shader()
+        self.reduction_shader = ShaderProgram(comp_path='shaders/reduction.comp', defines=self._current_defines, buffers=REDUCTION_BUFFERS)
+        self.dynamics_shader = ShaderProgram(comp_path='shaders/dynamics.comp', defines=self._current_defines, buffers=DYNAMICS_BUFFERS)
 
         # Tracking of PBOs state
         self._pbo_index = 0
@@ -357,10 +396,8 @@ class Renderer:
             # Sampling modes
             nb_samples=self._samples_per_rhab,
             pixel_samples=self._samples_per_px,
-            use_hybrid_sampling=self._use_hybrid_sampling,
-            sampling_mode=self._sampling_mode,  # 0 = Gaussian, 1 = Airy, 2 = Waveguide
+            sampling_target=int(self._sampling_target),
             randomness_mode=self._randomness_mode,
-            airy_lut=airy_sensitivity_lut(),
 
             # Visualisation defaults
             overlay_fallback=True,
@@ -388,18 +425,37 @@ class Renderer:
             aperture_follow=float(self._model.bundle.aperture_follow),
         )
 
+    def _dispatch_buffers(self) -> List[str]:
+        return [*self._baker.bvh_buffers.keys(), *self._baker.light_buffers.keys(), *DISPATCH_BUFFERS]
+
+    def _scene_buffers(self) -> List[str]:
+        return [*self._baker.bvh_buffers.keys(), *self._baker.light_buffers.keys()]
+
+    def _compile_dispatch_shader(self) -> 'ShaderProgram':
+        dispatch_blocks = len(self._dispatch_buffers())
+
+        if dispatch_blocks > self._max_compute_ssbo_blocks:
+            raise RuntimeError(
+                f'dispatch.comp would declare {dispatch_blocks} SSBO blocks, exceeding this '
+                f"GPU's GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS ({self._max_compute_ssbo_blocks}). "
+                'Reducing the number of simultaneous light types might help...'
+            )
+
+        return ShaderProgram(comp_path='shaders/dispatch.comp', defines=self._current_defines, buffers=self._dispatch_buffers())
+
     def _free_model_resources(self) -> None:
         """
         Tear down everything sized by or derived from the model
         """
 
-        # Compute shaders: dispatch + panoramic/perspective projection
-        self._invalidate_shaders()
-
-        # Reduction / dynamics compute shaders
-        for shader in (self.reduction_shader, self.dynamics_shader):
+        # Compute shaders
+        for shader in (self.dispatch_shader, self.reduction_shader, self.dynamics_shader, *self._projection_shaders.values()):
             if shader:
                 shader.free()
+
+        self._projection_shaders.clear()
+
+        self.dispatch_shader = None
         self.reduction_shader = None
         self.dynamics_shader = None
 
@@ -422,6 +478,8 @@ class Renderer:
         for shader in self._eyemesh_shaders.values():
             shader.free()
         self._eyemesh_shaders.clear()
+
+        self._eye_textures.free()
 
         # All per-ommatidium / per-rhabdomere SSBOs + PBOs and the lazy overlay / eye mesh VBOs that share the registry
         self.eye_buffers.free()
@@ -457,10 +515,10 @@ class Renderer:
         self._current_defines = self._collect_defines()
 
         self.dispatch_shader.free()
-        self.dispatch_shader = ShaderProgram(comp_path='shaders/dispatch.comp', defines=self._current_defines)
+        self.dispatch_shader = self._compile_dispatch_shader()
 
         self.reduction_shader.free()
-        self.reduction_shader = ShaderProgram(comp_path='shaders/reduction.comp', defines=self._current_defines)
+        self.reduction_shader = ShaderProgram(comp_path='shaders/reduction.comp', defines=self._current_defines, buffers=REDUCTION_BUFFERS)
 
         for s in self._projection_shaders.values():
             s.free()
@@ -509,15 +567,18 @@ class Renderer:
 
         if key not in self._eyemesh_shaders:
             prefix = 'subjective' if view_type == 'subjective' else 'external'
-            defines = self.eye_buffers.shader_defines.copy()
+            defines = {}
+            buffers = list(EYEMESH_BUFFERS)
 
             if overlay:
                 defines['OVERLAY_MODE'] = 1
+                buffers.append('overlay')
 
             self._eyemesh_shaders[key] = ShaderProgram(
                 vert_path=f'{prefix}.vert',
                 frag_path=f'{prefix}.frag',
-                defines=defines
+                defines=defines,
+                buffers=buffers
             )
 
         return self._eyemesh_shaders[key]
@@ -535,7 +596,7 @@ class Renderer:
 
 
             defines = {**self._current_defines, 'USE_LOD': 1} # USE_LOD enables LOD estimate. Voluntarily not used for ommatidia dispatch shader
-            self._projection_shaders[proj_name] = ShaderProgram(comp_path=shader_path, defines=defines)
+            self._projection_shaders[proj_name] = ShaderProgram(comp_path=shader_path, defines=defines, buffers=self._scene_buffers())
 
         return self._projection_shaders[proj_name]
 
@@ -560,9 +621,8 @@ class Renderer:
 
         defines = {}
 
-        defines.update(self.eye_buffers.shader_defines)
-        defines.update(self._baker.bvh_buffers.shader_defines)
-        defines.update(self._baker.light_buffers.shader_defines)
+        defines[self._sampling_strategy] = 1
+        defines['MAX_LP_MODES'] = self._model.max_modes
 
         for count, name in [
             (self._baker._nb_dir_lights, 'DIRECTIONAL'),
@@ -685,9 +745,9 @@ class Renderer:
 
         with self.dispatch_shader as shader:
 
-            with b.grouped_bind(), l.grouped_bind(), e.grouped_bind(['rays_intermediate', 'rhab_static', 'omm_static', 'rhab_dynamic', 'waveguide_lut']):
+            with shader.bind_buffers(b, l, e):
 
-                with self._baker.scene_textures.bind_all():
+                with self._baker.scene_textures.bind_all(), self._eye_textures.bind_all():
 
                     current_view = self.agent.view
                     if current_view != self._last_view_matrix:
@@ -706,9 +766,7 @@ class Renderer:
     def _reduction(self) -> None:
 
         with self.reduction_shader as shader:
-            with self.eye_buffers.grouped_bind(
-                    ['rays_intermediate', 'rhab_static', 'colors', 'depth',
-                     'depth_stats_b', 'ema_state', 'rhab_dynamic']):
+            with shader.bind_buffers(self.eye_buffers):
                 self._eye_uniforms.apply(shader)
 
                 rays_elements = self._model.N if self._model.bundle.fused_rhabdoms else self._model.size
@@ -720,7 +778,7 @@ class Renderer:
 
         with self.dynamics_shader as shader:
 
-            with self.eye_buffers.grouped_bind(['rhab_static', 'omm_static', 'colors', 'ema_state', 'rhab_dynamic', 'omm_dynamic']):
+            with shader.bind_buffers(self.eye_buffers):
 
                 self._eye_uniforms.apply(shader)
 
@@ -752,7 +810,11 @@ class Renderer:
         next_pbo_index = (self._pbo_index + 1) % 2
         fence = self._fences[next_pbo_index]
 
-        if fence:
+        if (fence and self._readback_mode != ReadbackMode.Wait and glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED):
+            out_array = (self._colours_cpu_buffer.copy() if self._readback_mode == ReadbackMode.Last
+                         else np.zeros_like(self._colours_cpu_buffer))
+
+        elif fence:
 
             with self.eye_buffers[f'pbo_{next_pbo_index}'].bind(mode_override=GL_PIXEL_PACK_BUFFER):
                 ptr = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes_to_read, GL_MAP_READ_BIT)
@@ -852,11 +914,7 @@ class Renderer:
 
             self._eye_uniforms.apply(shader)
 
-            to_bind = ['rhab_static', 'omm_static', 'rhab_dynamic', 'omm_dynamic', 'colors']
-            if self.overlay_enabled:
-                to_bind.append('overlay')
-
-            with self.eye_buffers.grouped_bind(to_bind):
+            with shader.bind_buffers(self.eye_buffers):
                 nb_units = self._model.size if self.output_mode == EyeOutput.Raw else self._model.N
 
                 vao, vertex_count = self._get_eyemesh_vao('cone')
@@ -886,11 +944,7 @@ class Renderer:
 
             self._eye_uniforms.apply(shader)
 
-            to_bind = ['rhab_static', 'omm_static', 'rhab_dynamic', 'omm_dynamic', 'colors']
-            if self.overlay_enabled:
-                to_bind.append('overlay')
-
-            with self.eye_buffers.grouped_bind(to_bind):
+            with shader.bind_buffers(self.eye_buffers):
                 nb_units = self._model.size if self.output_mode == EyeOutput.Raw else self._model.N
 
                 shape = 'hemisphere' if self.projection_mode == OmmatidiaProjection.Position else 'cone'
@@ -915,7 +969,7 @@ class Renderer:
         with self._get_projection_shader(view_name) as shader:
             glBindImageTexture(0, tex_id, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F)
 
-            with b.grouped_bind(), l.grouped_bind():
+            with shader.bind_buffers(b, l):
                 with self._baker.scene_textures.bind_all():
 
                     current_view = pov.view
@@ -939,7 +993,7 @@ class Renderer:
                     self._lights_uniforms.apply(shader)
 
                     glDispatchCompute((res[0] + 15) // 16, (res[1] + 15) // 16, 1)
-                    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+                    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT)
 
     def flush(self) -> Optional['VisualOutput']:
         """
@@ -1036,16 +1090,21 @@ class Renderer:
         elif view_mode in (DisplayMode.Panoramic, DisplayMode.Perspective, DisplayMode.Third_person):
             n = 'panoramic' if view_mode == DisplayMode.Panoramic else 'perspective'
 
-            self._baker.update()
-            self._raytrace_thirdperson(n, point_of_view)
+
+            with self.context.profiler('bake'):
+                self._baker.update()
+
+            with self.context.profiler('rt_view', gpu=True):
+                self._raytrace_thirdperson(n, point_of_view)
 
             tex_id, _ = self._get_projection_texture(n)
 
-            self.screen_surface.display(
-                tex_id,
-                false_colors=self.false_colours,
-                uv_encoded_textures=self.uv_encoded_textures
-            )
+            with self.context.profiler('display'):
+                self.screen_surface.display(
+                    tex_id,
+                    false_colors=self.false_colours,
+                    uv_encoded_textures=self.uv_encoded_textures
+                )
 
         if view_mode == DisplayMode.Third_person:
             self._render_external_view(point_of_view)
@@ -1055,7 +1114,10 @@ class Renderer:
 
         self._hdr_surface.blit_depth_to(target_fbo)
 
-        self._tonemap_pass()
+        with self.context.profiler('tonemap'):
+            self._tonemap_pass()
+
+        self.context.profiler.tick()
 
     def step(self, dt: Optional[float] = None, readback: bool = True) -> Optional['VisualOutput']:
         """
@@ -1074,7 +1136,8 @@ class Renderer:
             raise RuntimeError('renderer.step() requires an attached Context.')
 
         # Sync any CPU-side changes to the eye model
-        self.sync_cpu()
+        with self.context.profiler('sync'):
+            self.sync_cpu()
 
         step_dt = dt if dt is not None else self._context.dt
 
@@ -1091,9 +1154,13 @@ class Renderer:
             dither_counter=self._dither_counter,
         )
 
-        self._dispatch()
-        self._reduction()
-        self._dynamics()
+
+        with self.context.profiler('dispatch', gpu=True):
+            self._dispatch()
+        with self.context.profiler('reduce', gpu=True):
+            self._reduction()
+        with self.context.profiler('dynamics', gpu=True):
+            self._dynamics()
 
         self._frame_index += 1
 
@@ -1104,8 +1171,9 @@ class Renderer:
                 # Depth is paired with the current colour frame using a
                 # synchronous read. The old async path returns the previous
                 # colour frame and cannot safely be paired with current depth.
-                out_array, depth_stats = self._read_outputs_sync()
-                raw_depth = self._read_raw_depth_sync() if self._capture_raw_depth else None
+                with self.context.profiler('readback'):
+                    out_array, depth_stats = self._read_outputs_sync()
+                    raw_depth = self._read_raw_depth_sync() if self._capture_raw_depth else None
                 if out_array.size > 0:
                     out = VisualOutput(
                         out_array, self._model,
@@ -1347,7 +1415,6 @@ class Renderer:
             nb_tlas_nodes=len(self._baker.cpu_tlas_nodes),
             background_color=new_scene.background_color,
             use_sky=using_sky,
-            sky_texture=self._baker.scene_textures['sky_texture'].unit if using_sky else 0,
             sh_irradiance_coeffs=(new_scene.sky.sh_coeffs if using_sky
                                   else constant_sh(new_scene.background_color)),
         )
@@ -1502,55 +1569,104 @@ class Renderer:
         self._tiled_mode = bool(value)
         self._eye_uniforms.update(tiled_mode=self._tiled_mode)
 
-    @property
-    def hybrid_sampling(self) -> bool:
-        """Toggle between Importance Sampling (False) and Hybrid Weighted Sampling (True)."""
-        return self._use_hybrid_sampling
+    def _bake_sensitivity_LUT(self) -> np.ndarray:
 
-    @hybrid_sampling.setter
-    def hybrid_sampling(self, value: bool) -> None:
-        self._use_hybrid_sampling = bool(value)
-        self._eye_uniforms.update(use_hybrid_sampling=self._use_hybrid_sampling)
+        if self._sampling_strategy != 'SAMPLER_LUT':
+            return np.zeros(1, dtype=np.float32)
 
-    def _get_waveguide_lut(self) -> np.ndarray:
+        if self._custom_lut is not None:
+            curr_LUT = self._custom_lut
+        else:
+            bundle = self._model.bundle
+
+            if bundle.focal_um is None:
+                return waveguide_sensitivity_LUT([], [], 1.0)
+
+            f_number = float(self._model.f_number)
+
+            curr_LUT = waveguide_sensitivity_LUT(
+                diameters_um=bundle.diameters_um,
+                wavelengths_um=np.asarray(bundle.wavelengths_nm, dtype=np.float64) * 1e-3,
+                f_number=f_number,
+                n_rhabdomere=bundle.n_rhabdomere,
+                n_surround=bundle.n_surround,
+                defocus_um=bundle.tip_defocus_um,
+                focal_um=bundle.focal_um,
+            )
+
+        if curr_LUT.size == LUT_SIZE:
+            curr_LUT = np.tile(curr_LUT, LUT_MODE_SLOTS)
+
+        curr_iCDF_LUT = invert_lut_cdf(curr_LUT)
+        gaussian_ICDF_LUT = invert_lut_cdf(gaussian_sensitivity_lut())  # TODO: Maybe avoid always adding the gaussian? It's cheap tho
+
+        return np.concatenate([gaussian_ICDF_LUT, curr_iCDF_LUT])
+
+    def _bake_mode_LUTs(self) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Per-rhabdomere-type angular sensitivity profiles for SamplingMode.Waveguide.
-
-        Falls back to Gaussians if the bundle has no focal length (no F-number, so no mode coupling to compute)
+        Bakes per-mode profiles (rows: saccade step, mode, rhab type, columns: radius) and HWHMs
+        (over pupil x saccade grid)
+         Profiles are pupil-independent so only that axis' dark slice is kept
         """
+
         bundle = self._model.bundle
+        max_modes = self._model.max_modes
 
-        if bundle.focal_um is None:
-            return waveguide_sensitivity_lut([], [], 1.0)
+        n_slots = N_PUPIL_STEPS * N_SACCADE_STEPS * max_modes * LUT_MODE_SLOTS
+        n_rows = N_SACCADE_STEPS * max_modes * LUT_MODE_SLOTS
+        fallback = (np.zeros((n_rows, LUT_SIZE), dtype=np.float32), np.ones(n_slots, dtype=np.float32))
 
-        apertures = np.asarray(self._model.buffer['aperture_um'], dtype=np.float64)
-        f_number = float(bundle.focal_um / max(np.median(apertures), 1e-6))
+        if self._sampling_strategy != 'SAMPLER_LUT' or not self._model.has_waveguide_optics or bundle.focal_um is None:
+            return fallback
 
-        return waveguide_sensitivity_lut(
+        f_number = float(self._model.f_number)     # constant F#
+
+        profiles, mode_hwhm = waveguide_modes_LUT(
             diameters_um=bundle.diameters_um,
             wavelengths_um=np.asarray(bundle.wavelengths_nm, dtype=np.float64) * 1e-3,
             f_number=f_number,
             n_rhabdomere=bundle.n_rhabdomere,
             n_surround=bundle.n_surround,
-            defocus_um=bundle.tip_defocus_um,
+            rest_defocus_um=bundle.tip_defocus_um,
+            saccade_ampl_um=bundle.ampl_ax_um,
+            pupil_distance_um=bundle.pupil_distance_um,
             focal_um=bundle.focal_um,
+            max_modes=max_modes,
         )
 
+        return profiles[:n_rows * LUT_SIZE].reshape(n_rows, LUT_SIZE), mode_hwhm
+
     @property
-    def sampling_mode(self) -> 'SamplingMode':
-        """The sensitivity profile used for weighting: 'gaussian', 'airy' or 'waveguide'."""
-        return self._sampling_mode
+    def sampling_target(self) -> 'SamplingTarget':
+        """Which sensitivity target profile rays are drawn from."""
+        return self._sampling_target
 
-    @sampling_mode.setter
-    def sampling_mode(self, value: Union[int, str, 'SamplingMode']) -> None:
-        self._sampling_mode = to_enum(value, SamplingMode)
-        self._eye_uniforms.update(sampling_mode=int(self._sampling_mode))
+    @sampling_target.setter
+    def sampling_target(self, value: Union[int, str, 'SamplingTarget']) -> None:
 
-        if self._sampling_mode is SamplingMode.Waveguide and not self._use_hybrid_sampling:
-            self.hybrid_sampling = True
-            print('Sampling Mode: Waveguide. Enabling hybrid sampling.')
+        mode = to_enum(value, SamplingTarget)
 
-        print(f"Sampling Mode: {self._sampling_mode.name}")
+        errs = set()
+        if mode in (SamplingTarget.Waveguide, SamplingTarget.Custom):
+            if self._sampling_strategy != 'SAMPLER_LUT':
+                errs.add('the LUT-based sampling strategy')
+            if mode == SamplingTarget.Custom and self._custom_lut is None:
+                errs.add('a custom LUT')
+            if mode == SamplingTarget.Waveguide and not self._model.has_waveguide_optics:
+                errs.add('a model built with Waveguide optics')
+
+        if errs:
+            errs = list(errs)
+            if len(errs) <= 2:
+                err_print = ' and '.join(errs)
+            else:
+                err_print = ','.join(errs[:2]) + f' and {errs[-1]}'
+            raise ValueError(f"Can't set {mode.name} target. It needs {err_print}.")
+
+        self._sampling_target = mode
+        strat = 'LUT-based' if self._sampling_strategy == 'SAMPLER_LUT' else 'pure importance'
+        print(f'Sampling Target: {self._sampling_target.name} (achieved using {strat} sampling)')
+        self._eye_uniforms.update(sampling_target=int(self._sampling_target))
 
     @property
     def model_exaggeration(self) -> float:
@@ -1635,6 +1751,15 @@ class Renderer:
     def time_dithering(self, value: bool) -> None:
         self._time_dithering = bool(value)
         print(f"Time dithering: {'Enabled' if self._time_dithering else 'Disabled'}.")
+
+    @property
+    def readback_mode(self) -> 'ReadbackMode':
+        """What step() returns when the previous frame isn't ready on the GPU yet."""
+        return self._readback_mode
+
+    @readback_mode.setter
+    def readback_mode(self, value: Union[int, str, ReadbackMode]) -> None:
+        self._readback_mode = to_enum(value, ReadbackMode)
 
     @property
     def randomness_mode(self) -> 'RandomnessMode':
