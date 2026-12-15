@@ -25,6 +25,23 @@ uniform float saccade_drive;
 uniform float trigger_delay;       // onset latency between light detection and movement start (s)
 uniform float aperture_follow;     // Swing effect: how much of the lateral move the aperture follows
 
+// Jitter control: the same movement, but started at random instead of by light (see Renderer.set_jitter)
+uniform bool  jitter_enabled;
+uniform float jitter_probability;      // chance per step that an ommatidium able to trigger does
+uniform int   jitter_seed;             // one random sequence per seed
+uniform int   jitter_step;             // dynamics steps since the jitter was set
+uniform int   jitter_direction_seed;   // >= 0: a random, fixed lateral direction per ommatidium; < 0: anatomical
+
+uint jitter_hash(uint v) {             // PCG output function
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+float jitter_uniform(uint a, uint b, uint c) {   // in [0, 1)
+    return float(jitter_hash(a ^ jitter_hash(b ^ jitter_hash(c))) >> 8u) / 16777216.0;
+}
+
 // Bilinearly interpolate one mode's HWHM at [pupil, saccade] grid pos
 float mode_hwhm_at(uint mode, uint rhab_type, float drive, float frac) {
 
@@ -100,7 +117,10 @@ void main() {
     // A crossing of clean_contrast launches the sequence:
     //   idle -> latency (fixed onset delay, committed) -> moving (fixed-duration ballistic
     //   move, also committed) -> returning (interruptible by a new trigger)
-    bool  triggered  = enable_actuation && (clean_contrast > 0.0);
+    bool  stimulus   = jitter_enabled
+        ? jitter_uniform(omm_idx, uint(jitter_step), uint(jitter_seed)) < jitter_probability
+        : clean_contrast > 0.0;
+    bool  triggered  = enable_actuation && stimulus;
     float mech_phase = od.mech_phase;
     float mech_t      = od.mech_t + dt;
     float mech_frac0 = od.mech_frac0;
@@ -175,7 +195,12 @@ void main() {
         RhabdomereStatic rs = rhab_static[rhab_idx];
 
         // Compose lateral movements (microsaccade + retinal movement)
-        vec2 sacc_off = od.curr_lateral_disp * os.saccade_dxdy;
+        vec2 sacc_dir = os.saccade_dxdy;
+        if (jitter_enabled && jitter_direction_seed >= 0) {
+            float a = 6.28318530718 * jitter_uniform(omm_idx, 0u, uint(jitter_direction_seed));
+            sacc_dir = mat2(cos(a), sin(a), -sin(a), cos(a)) * sacc_dir;    // same length, random direction
+        }
+        vec2 sacc_off = od.curr_lateral_disp * sacc_dir;
         vec2 musc_off = muscle_tug * os.retina_dxdy;
         vec2 total_xy = rs.rest_offset + sacc_off + musc_off;
 

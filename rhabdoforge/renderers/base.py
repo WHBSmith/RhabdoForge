@@ -204,6 +204,8 @@ class Renderer:
         self.microsaccades_enabled = enable_microsaccades
         self._override_pupil_drive: Optional[float] = None
         self._override_saccade_drive: Optional[float] = None
+        self._jitter_enabled: bool = False
+        self._jitter_step: int = 0
 
         self.false_colours: bool = False            # TODO: expose these (and generate UV-encoded assets for demo)
         self.uv_encoded_textures: bool = False
@@ -423,6 +425,13 @@ class Renderer:
             saccade_drive=0.0,
             trigger_delay=self._trigger_delay,
             aperture_follow=float(self._model.bundle.aperture_follow),
+
+            # Jitter control (off unless set_jitter is called)
+            jitter_enabled=False,
+            jitter_probability=0.0,
+            jitter_seed=0,
+            jitter_step=0,
+            jitter_direction_seed=-1,
         )
 
     def _dispatch_buffers(self) -> List[str]:
@@ -775,6 +784,10 @@ class Renderer:
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
 
     def _dynamics(self) -> None:
+
+        if self._jitter_enabled:
+            self._eye_uniforms.update(jitter_step=self._jitter_step)
+            self._jitter_step += 1
 
         with self.dynamics_shader as shader:
 
@@ -1860,6 +1873,26 @@ class Renderer:
         self._eye_uniforms.update(
             force_pupil_drive=is_overriden,
             pupil_drive=self._override_pupil_drive if is_overriden else 0.0,
+        )
+
+    def set_jitter(self, probability: Optional[float], seed: int = 0, direction_seed: Optional[int] = None) -> None:
+        """
+        Start the photomechanical saccades at random instead of by light, keeping their timing and amplitude.
+        A control for whether the light-driven movement matters beyond movement as such. ``None`` restores the reflex.
+
+        An ommatidium that could be triggered (idle or returning) is, with ``probability`` per step. The sequence
+        is fixed by ``seed`` and restarts from its beginning on each call. With ``direction_seed`` each ommatidium
+        also moves along its own random direction instead of its anatomical one (fixed for a given seed).
+        Microsaccades must be enabled for anything to move.
+        """
+        self._jitter_enabled = probability is not None
+        self._jitter_step = 0
+        self._eye_uniforms.update(
+            jitter_enabled=self._jitter_enabled,
+            jitter_probability=float(probability or 0.0),
+            jitter_seed=int(seed) % 2**31,
+            jitter_step=0,
+            jitter_direction_seed=-1 if direction_seed is None else int(direction_seed) % 2**31,
         )
 
     @property
